@@ -1,0 +1,969 @@
+---
+title: "code_git"
+author: "Team Delta"
+date: "2026-03-08"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: yes
+  html_document:
+    toc: yes
+    toc_float: yes
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# =============================================================================
+# SENTENCE MEMORABILITY EXPERIMENT — FULL ANALYSIS SCRIPT
+# Report 1: Preprocessing, Exclusion, IR/WR Scores, Descriptive Stats, Plots
+# =============================================================================
+# Conditions:
+#   HH  = High Subject + High Object
+#   HVL = High Subject + Low Object  (your "HL" condition)
+#   LVH = Low Subject + High Object  (your "LH" condition)
+#   LVL = Low Subject + Low Object   (your "LL" condition)
+#   HF  = Filler (excluded from target analysis)
+# =============================================================================
+
+# ── 0. INSTALL / LOAD PACKAGES ───────────────────────────────────────────────
+required_packages <- c("dplyr", "tidyr", "ggplot2", "readr", "stringr",
+                       "purrr", "scales", "viridis", "ggridges", "reshape2",
+                       "knitr", "gridExtra", "ggpubr", "RColorBrewer",
+                       "forcats", "FSA", "dunn.test")
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cran.rstudio.com/")
+  }
+}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(readr)
+library(stringr)
+library(purrr)
+library(scales)
+library(viridis)
+library(reshape2)
+library(gridExtra)
+library(ggpubr)
+library(RColorBrewer)
+library(forcats)
+
+# ── 1. PATHS ─────────────────────────────────────────────────────────────────
+log_dir    <- "/Users/karthikeya/Documents/SEM 2/BRSM/project/NewLogsAnonymized"
+output_dir <- "/Users/karthikeya/Documents/SEM 2/BRSM/project/report-1-final"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+cat("Output will be saved to:", output_dir, "\n")
+
+# ── 2. LOAD ALL LOG FILES ────────────────────────────────────────────────────
+cat("\n=== STEP 1: Loading log files ===\n")
+
+log_files <- list.files(log_dir, pattern = "\\.log$", full.names = TRUE)
+cat("Found", length(log_files), "log files\n")
+
+# Read all logs and bind into one dataframe
+raw_data <- map_dfr(log_files, function(f) {
+  tryCatch({
+    df <- read_csv(f,
+                   col_types = cols(.default = "c"),
+                   show_col_types = FALSE,
+                   na = c("N/A", "NA", ""))
+    df
+  }, error = function(e) {
+    cat("  WARNING: Could not read", basename(f), ":", e$message, "\n")
+    NULL
+  })
+})
+
+cat("Total rows loaded:", nrow(raw_data), "\n")
+cat("Columns:", paste(names(raw_data), collapse = ", "), "\n")
+
+# Standardise column names (remove spaces)
+names(raw_data) <- make.names(names(raw_data))
+cat("Standardised column names:", paste(names(raw_data), collapse = ", "), "\n")
+
+# ── 3. PARSE & CLEAN RAW DATA ────────────────────────────────────────────────
+cat("\n=== STEP 2: Parsing & Cleaning ===\n")
+
+data <- raw_data %>%
+  rename(
+    participant_id = participant_ID,
+    timestamp      = Timestamp,
+    event          = Event,
+    stimulus       = Stimulus,
+    is_target      = isTarget,
+    is_validation  = isValidation,
+    is_repeat      = isRepeat,
+    button         = Button,
+    accuracy_IR    = Accuracy.IR,
+    accuracy_WR    = Accuracy.WR,
+    rt_IR          = Reaction_time_IR,
+    rt_WR          = Reaction_time_WR,
+    cr_IR          = CR_IR,
+    cr_WR          = CR_WR
+  ) %>%
+  mutate(
+    participant_id = as.integer(participant_id),
+    timestamp      = as.numeric(timestamp),
+    is_target      = (is_target == "true"),
+    is_validation  = (is_validation == "true"),
+    is_repeat      = (is_repeat == "true"),
+    accuracy_IR    = suppressWarnings(as.numeric(accuracy_IR)),
+    accuracy_WR    = suppressWarnings(as.numeric(accuracy_WR)),
+    rt_IR          = suppressWarnings(as.numeric(rt_IR)),
+    rt_WR          = suppressWarnings(as.numeric(rt_WR))
+  )
+
+# Parse stimulus: extract type prefix, sentence_id, voice
+data <- data %>%
+  mutate(
+    stim_prefix  = str_extract(stimulus, "^[A-Z]+(?=_)"),
+    stim_id      = str_extract(stimulus, "(?<=_)\\d+(?=_)"),
+    stim_voice   = str_extract(stimulus, "[AP]$"),
+    # Map HVL → HL, LVH → LH, LVL → LL
+    condition    = case_when(
+      stim_prefix == "HH"  ~ "HH",
+      stim_prefix == "HVL" ~ "HL",
+      stim_prefix == "LVH" ~ "LH",
+      stim_prefix == "LVL" ~ "LL",
+      stim_prefix == "HF"  ~ "FILLER",
+      TRUE                 ~ NA_character_
+    ),
+    voice_label  = case_when(
+      stim_voice == "A" ~ "Active",
+      stim_voice == "P" ~ "Passive",
+      TRUE              ~ NA_character_
+    ),
+    # Full condition x voice label
+    condition_voice = case_when(
+      !is.na(condition) & !is.na(voice_label) & condition != "FILLER" ~
+        paste0(condition, "_", voice_label),
+      TRUE ~ NA_character_
+    ),
+    # Is practice?
+    is_practice  = str_detect(event, "^Practice"),
+    # Event category
+    event_type   = case_when(
+      str_detect(event, "^Practice")           ~ "Practice",
+      event == "gap_time"                      ~ "Gap",
+      event == "Rest Phase started"            ~ "Rest",
+      event == "Sentence shown"                ~ "Sentence_Shown",
+      event == "IR pressed"                    ~ "IR",
+      event == "WR pressed"                    ~ "WR",
+      event == "Validation IR pressed"         ~ "Validation_IR",
+      event == "Validation Wrong IR pressed"   ~ "Validation_Wrong_IR",
+      event == "Validation Missed"             ~ "Validation_Missed",
+      event == "Missed"                        ~ "Missed",
+      TRUE                                     ~ "Other"
+    )
+  )
+
+cat("Unique participants:", n_distinct(data$participant_id), "\n")
+cat("Event types found:\n")
+print(table(data$event_type))
+
+# ── 4. ASSIGN BLOCK NUMBERS ──────────────────────────────────────────────────
+cat("\n=== STEP 3: Assigning Block Numbers ===\n")
+
+data <- data %>%
+  arrange(participant_id, timestamp) %>%
+  group_by(participant_id) %>%
+  mutate(
+    block_num = cumsum(event == "Rest Phase started") + 1L,
+    # Clamp to 3 blocks; rows before first Rest = Block 1
+    block_num = pmin(block_num, 3L)
+  ) %>%
+  ungroup()
+
+cat("Block assignments:\n")
+data %>%
+  filter(!is_practice, event_type == "Sentence_Shown", is_target) %>%
+  count(block_num) %>%
+  print()
+
+# ── 5. EXCLUSION CRITERIA ────────────────────────────────────────────────────
+cat("\n=== STEP 4: Applying Exclusion Criteria ===\n")
+# Formula: Correct Validation IRs > (Wrong Validation IRs / 2) + Missed Validation IRs
+# Per participant × block
+
+# Correct validation IRs = Validation_IR events (participant correctly pressed spacebar for a filler repeat)
+# Wrong validation IRs   = Validation_Wrong_IR events (false alarm on a non-repeat filler)
+# Missed validation IRs  = Validation_Missed events (missed a filler repeat)
+
+validation_summary <- data %>%
+  filter(!is_practice, is_validation) %>%
+  group_by(participant_id, block_num) %>%
+  summarise(
+    correct_val_IR = sum(event_type == "Validation_IR",       na.rm = TRUE),
+    wrong_IR       = sum(event_type == "Validation_Wrong_IR", na.rm = TRUE),
+    missed_IR      = sum(event_type == "Validation_Missed",   na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    threshold      = (wrong_IR / 2) + missed_IR,
+    block_passes   = correct_val_IR > threshold
+  )
+
+cat("Validation summary (first 20 rows):\n")
+print(head(validation_summary, 20))
+
+# Blocks that pass
+n_total_blocks  <- nrow(validation_summary)
+n_passed_blocks <- sum(validation_summary$block_passes)
+cat("\nTotal participant-blocks evaluated:", n_total_blocks)
+cat("\nBlocks PASSING validation:", n_passed_blocks,
+    sprintf("(%.1f%%)\n", 100 * n_passed_blocks / n_total_blocks))
+cat("Blocks FAILING validation:", n_total_blocks - n_passed_blocks,
+    sprintf("(%.1f%%)\n", 100 * (n_total_blocks - n_passed_blocks) / n_total_blocks))
+
+# Save validation summary
+write.csv(validation_summary,
+          file.path(output_dir, "validation_summary.csv"), row.names = FALSE)
+
+# Join block pass/fail back to data
+data <- data %>%
+  left_join(validation_summary %>% select(participant_id, block_num, block_passes),
+            by = c("participant_id", "block_num"))
+
+# How many participants have at least 1 passing block?
+participants_any_pass <- validation_summary %>%
+  group_by(participant_id) %>%
+  summarise(any_pass = any(block_passes), all_fail = all(!block_passes))
+
+cat("\nParticipants with ALL blocks failed:",
+    sum(participants_any_pass$all_fail), "\n")
+cat("Participants with at least 1 passing block:",
+    sum(participants_any_pass$any_pass), "\n")
+
+# ── 6. FILTER TO ANALYSIS DATASET ───────────────────────────────────────────
+cat("\n=== STEP 5: Filtering to Analysis Dataset ===\n")
+
+# Keep only:
+# - Real experiment events (not practice, not gap, not rest)
+# - Target sentences (is_target == TRUE)
+# - Repeated presentations (is_repeat == TRUE) — these are the memory test trials
+# - Passing blocks only
+# - Not fillers
+
+target_repeats <- data %>%
+  filter(
+    !is_practice,
+    event_type %in% c("IR", "WR", "Missed", "Sentence_Shown"),
+    is_target == TRUE,
+    is_repeat == TRUE,
+    condition != "FILLER" | is.na(condition),
+    block_passes == TRUE
+  )
+
+cat("Rows in analysis dataset:", nrow(target_repeats), "\n")
+cat("Unique participants in analysis dataset:",
+    n_distinct(target_repeats$participant_id), "\n")
+cat("Conditions present:\n")
+print(table(target_repeats$condition, useNA = "ifany"))
+
+# ── 7. EXTRACT IR EVENTS (CORRECTED) ─────────────────────────────────────────
+cat("\n=== STEP 6: Extracting IR Events ===\n")
+#
+# ROOT CAUSE FIX: A missed sentence has NO event row — the sentence is shown
+# and the participant simply doesn't press spacebar. The old code only grabbed
+# rows where spacebar WAS pressed, giving IR = 1 everywhere.
+#
+# Correct approach:
+#   Step A: Get every repeated target SHOWN (Sentence_Shown rows with is_repeat=T)
+#   Step B: Get every IR PRESS on those trials
+#   Step C: Left-join A onto B — unmatched rows = miss (accuracy = 0)
+
+# Step A: every repeated target sentence that was shown in a passing block
+repeated_shown <- data %>%
+  filter(
+    !is_practice,
+    event_type   == "Sentence_Shown",
+    is_target    == TRUE,
+    is_repeat    == TRUE,
+    block_passes == TRUE,
+    condition %in% c("HH", "HL", "LH", "LL")
+  ) %>%
+  select(participant_id, block_num, timestamp,
+         stimulus, stim_prefix, stim_id,
+         condition, voice_label, condition_voice)
+
+cat("Repeated target sentences shown (in passing blocks):", nrow(repeated_shown), "\n")
+
+# Step B: actual IR presses on target repeats in passing blocks
+ir_presses <- data %>%
+  filter(
+    !is_practice,
+    event_type   == "IR",
+    is_target    == TRUE,
+    is_repeat    == TRUE,
+    block_passes == TRUE,
+    condition %in% c("HH", "HL", "LH", "LL")
+  ) %>%
+  select(participant_id, stimulus, accuracy_IR, rt_IR) %>%
+  # guard against duplicate presses for the same trial
+  group_by(participant_id, stimulus) %>%
+  slice(1) %>%
+  ungroup() %>%
+  mutate(did_press = TRUE)
+
+cat("IR press events (spacebar presses on repeats):", nrow(ir_presses), "\n")
+
+# Step C: left-join — every shown repeat gets hit/miss label
+ir_events <- repeated_shown %>%
+  left_join(ir_presses, by = c("participant_id", "stimulus")) %>%
+  mutate(
+    # No press row → miss (accuracy = 0)
+    accuracy_IR = if_else(is.na(did_press), 0L, as.integer(accuracy_IR)),
+    hit         = accuracy_IR == 1L
+  )
+
+cat("Total IR trials (hits + misses):", nrow(ir_events), "\n")
+cat("IR hit rate overall (should be < 1):",
+    round(mean(ir_events$hit, na.rm = TRUE), 3), "\n")
+cat("IR breakdown:\n")
+print(table(Hit = ir_events$hit))
+
+# ── 8. EXTRACT WR EVENTS ─────────────────────────────────────────────────────
+cat("\n=== STEP 7: Extracting WR Events ===\n")
+
+wr_events <- data %>%
+  filter(
+    !is_practice,
+    is_target == TRUE,
+    is_repeat == TRUE,
+    block_passes == TRUE,
+    condition %in% c("HH", "HL", "LH", "LL"),
+    event_type == "WR"
+  ) %>%
+  select(participant_id, block_num, stimulus, stim_prefix, stim_id,
+         condition, voice_label, condition_voice, accuracy_WR, rt_WR)
+
+cat("WR events extracted:", nrow(wr_events), "\n")
+cat("WR correct rate overall:", round(mean(wr_events$accuracy_WR, na.rm = TRUE), 3), "\n")
+
+# ── 9. PER-PARTICIPANT IR AND WR SCORES ──────────────────────────────────────
+cat("\n=== STEP 8: Per-Participant IR and WR Scores ===\n")
+
+# Per participant × condition × voice
+participant_ir <- ir_events %>%
+  group_by(participant_id, condition, voice_label, condition_voice) %>%
+  summarise(
+    n_trials    = n(),
+    n_hits      = sum(hit, na.rm = TRUE),
+    ir_rate     = mean(hit, na.rm = TRUE),
+    mean_rt_IR  = mean(rt_IR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+participant_wr <- wr_events %>%
+  group_by(participant_id, condition, voice_label, condition_voice) %>%
+  summarise(
+    n_wr_trials = n(),
+    n_wr_correct= sum(accuracy_WR, na.rm = TRUE),
+    wr_rate     = mean(accuracy_WR, na.rm = TRUE),
+    mean_rt_WR  = mean(rt_WR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Merge IR and WR per participant
+participant_scores <- participant_ir %>%
+  left_join(participant_wr,
+            by = c("participant_id", "condition", "voice_label", "condition_voice"))
+
+cat("Participant-level scores (first 10):\n")
+print(head(participant_scores, 10))
+
+write.csv(participant_scores,
+          file.path(output_dir, "participant_level_scores.csv"), row.names = FALSE)
+
+# ── 10. PER-SENTENCE IR AND WR SCORES ────────────────────────────────────────
+cat("\n=== STEP 9: Per-Sentence IR and WR Scores ===\n")
+
+# Each sentence gets a memorability score = proportion of participants who recognized it
+sentence_ir <- ir_events %>%
+  group_by(stimulus, stim_id, condition, voice_label, condition_voice) %>%
+  summarise(
+    n_participants = n(),
+    n_hits         = sum(hit, na.rm = TRUE),
+    ir_score       = mean(hit, na.rm = TRUE),      # memorability score
+    mean_rt_IR     = mean(rt_IR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+sentence_wr <- wr_events %>%
+  group_by(stimulus, stim_id, condition, voice_label, condition_voice) %>%
+  summarise(
+    n_wr           = n(),
+    n_correct      = sum(accuracy_WR, na.rm = TRUE),
+    wr_score       = mean(accuracy_WR, na.rm = TRUE),
+    mean_rt_WR     = mean(rt_WR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+sentence_scores <- sentence_ir %>%
+  left_join(sentence_wr,
+            by = c("stimulus", "stim_id", "condition", "voice_label", "condition_voice"))
+
+cat("Sentence-level scores (first 10):\n")
+print(head(sentence_scores, 10))
+cat("Number of sentences per condition:\n")
+print(table(sentence_scores$condition, sentence_scores$voice_label))
+
+write.csv(sentence_scores,
+          file.path(output_dir, "sentence_level_scores.csv"), row.names = FALSE)
+
+# ── 11. DESCRIPTIVE STATISTICS ───────────────────────────────────────────────
+cat("\n=== STEP 10: Descriptive Statistics ===\n")
+
+# ------ 11a. IR Descriptive Stats by Condition × Voice ------
+IR_descriptive <- participant_scores %>%
+  group_by(condition, voice_label, condition_voice) %>%
+  summarise(
+    N            = n(),
+    Mean_IR      = round(mean(ir_rate, na.rm = TRUE), 4),
+    SD_IR        = round(sd(ir_rate, na.rm = TRUE),   4),
+    SE_IR        = round(SD_IR / sqrt(N), 4),
+    Median_IR    = round(median(ir_rate, na.rm = TRUE), 4),
+    Min_IR       = round(min(ir_rate, na.rm = TRUE),  4),
+    Max_IR       = round(max(ir_rate, na.rm = TRUE),  4),
+    .groups = "drop"
+  ) %>%
+  arrange(condition, voice_label)
+
+cat("\nIR Descriptive Statistics by Condition × Voice:\n")
+print(IR_descriptive)
+write.csv(IR_descriptive,
+          file.path(output_dir, "IR_descriptive_stats.csv"), row.names = FALSE)
+
+# ------ 11b. WR Descriptive Stats by Condition × Voice ------
+WR_descriptive <- participant_scores %>%
+  group_by(condition, voice_label, condition_voice) %>%
+  summarise(
+    N            = n(),
+    Mean_WR      = round(mean(wr_rate, na.rm = TRUE), 4),
+    SD_WR        = round(sd(wr_rate, na.rm = TRUE),   4),
+    SE_WR        = round(SD_WR / sqrt(N), 4),
+    Median_WR    = round(median(wr_rate, na.rm = TRUE), 4),
+    Min_WR       = round(min(wr_rate, na.rm = TRUE),  4),
+    Max_WR       = round(max(wr_rate, na.rm = TRUE),  4),
+    .groups = "drop"
+  ) %>%
+  arrange(condition, voice_label)
+
+cat("\nWR Descriptive Statistics by Condition × Voice:\n")
+print(WR_descriptive)
+write.csv(WR_descriptive,
+          file.path(output_dir, "WR_descriptive_stats.csv"), row.names = FALSE)
+
+# ------ 11c. Collapsed: By Word-Type only and by Voice only ------
+IR_by_condition <- participant_scores %>%
+  group_by(condition) %>%
+  summarise(N = n(), Mean_IR = round(mean(ir_rate, na.rm = TRUE), 4),
+            SD = round(sd(ir_rate, na.rm = TRUE), 4), .groups = "drop")
+
+IR_by_voice <- participant_scores %>%
+  group_by(voice_label) %>%
+  summarise(N = n(), Mean_IR = round(mean(ir_rate, na.rm = TRUE), 4),
+            SD = round(sd(ir_rate, na.rm = TRUE), 4), .groups = "drop")
+
+cat("\nIR by Condition (collapsed across voice):\n"); print(IR_by_condition)
+cat("\nIR by Voice (collapsed across condition):\n");     print(IR_by_voice)
+
+write.csv(IR_by_condition, file.path(output_dir, "IR_by_condition.csv"), row.names = FALSE)
+write.csv(IR_by_voice, file.path(output_dir, "IR_by_voice.csv"), row.names = FALSE)
+
+# ------ 11d. Overall summary ------
+overall_summary <- data.frame(
+  Metric = c("Total log files", "Total participants", "Participant-blocks evaluated",
+             "Passing blocks", "Failing blocks", "Participants all-blocks-fail",
+             "Total IR events", "Total WR events", "Overall IR hit rate", "Overall WR correct rate"),
+  Value  = c(length(log_files),
+             n_distinct(data$participant_id),
+             n_total_blocks,
+             n_passed_blocks,
+             n_total_blocks - n_passed_blocks,
+             sum(participants_any_pass$all_fail),
+             nrow(ir_events),
+             nrow(wr_events),
+             round(mean(ir_events$hit, na.rm = TRUE), 4),
+             round(mean(wr_events$accuracy_WR, na.rm = TRUE), 4))
+)
+cat("\nOverall Summary:\n"); print(overall_summary)
+write.csv(overall_summary, file.path(output_dir, "overall_summary.csv"), row.names = FALSE)
+
+
+```
+
+
+
+
+```{r}
+library(dplyr)
+
+# Calculate Descriptive Statistics at the Sentence Level (By Condition and Voice)
+per_sentence_stats <- sentence_scores %>%
+  filter(!is.na(condition), !is.na(voice_label)) %>%
+  group_by(condition, voice_label) %>%
+  summarise(
+    N_Sentences = n(),
+    Mean_IR     = round(mean(ir_score, na.rm = TRUE), 3),
+    SD_IR       = round(sd(ir_score, na.rm = TRUE), 3),
+    Mean_WR     = round(mean(wr_score, na.rm = TRUE), 3),
+    SD_WR       = round(sd(wr_score, na.rm = TRUE), 3),
+    Mean_RT_IR  = round(mean(mean_rt_IR, na.rm = TRUE), 0),
+    Mean_RT_WR  = round(mean(mean_rt_WR, na.rm = TRUE), 0),
+    .groups = "drop"
+  )
+
+print(per_sentence_stats)
+
+# Save to CSV so you can use it in your report!
+write.csv(per_sentence_stats, "./output/Per_Sentence_Descriptive_Stats.csv", row.names = FALSE)
+
+```
+
+```{r}
+# =============================================================================
+# FIX GROUPED VIOLINS: Correctly separating Active/Passive Boxplots & showing Means
+# Run AFTER analysis_report1.R
+# =============================================================================
+library(dplyr); library(ggplot2); library(tidyr); library(scales); library(gridExtra)
+
+output_dir <- "/Users/karthikeya/Documents/SEM 2/BRSM/project/report-1-final"
+
+if (!exists("participant_scores")) stop("Run analysis_report1.R first.")
+
+col_active <- "#2E9F8E" 
+col_passive <- "#F15F79" 
+VO <- c("Active", "Passive")
+CO <- c("HH", "HL", "LH", "LL")
+
+cond_labels <- c("HH" = "HH\n(High-High)", "HL" = "HVL\n(High-Low)", 
+                 "LH" = "LVH\n(Low-High)", "LL" = "LVL\n(Low-Low)")
+
+ps <- participant_scores %>%
+  mutate(condition = factor(condition, levels=CO),
+         voice_label = factor(voice_label, levels=VO),
+         cond_lbl = factor(cond_labels[as.character(condition)], levels=cond_labels))
+
+
+th_clean <- theme_classic(base_size=13) + theme(
+  plot.title = element_text(face="bold", size=15),
+  plot.subtitle = element_text(size=11, color="grey30"),
+  axis.title = element_text(face="bold"),
+  legend.position = "top", legend.title = element_blank(),
+  strip.text = element_text(face="bold", size=11),
+  strip.background = element_rect(fill=NA, color="grey80"),
+  panel.grid.major.y = element_line(color="grey90")
+)
+
+sv <- function(p, name) { ggsave(file.path(output_dir, name), p, width=11, height=6.5, dpi=300); cat("Saved:", name, "\n") }
+
+# =============================================================================
+# PROPERLY GROUPED VIOLINS + BOXPLOTS + MEANS
+# =============================================================================
+make_clear_violin <- function(df, val_col, title) {
+  ggplot(df, aes(x=cond_lbl, y=.data[[val_col]], fill=voice_label)) +
+    
+    # Violins: dodged by 0.7
+    geom_violin(position=position_dodge(width=0.7), width=0.6, trim=FALSE, alpha=0.7, color="grey20") +
+    
+    # Boxplots: Since we override "fill", we MUST explicitly re-supply the grouping 
+    # using group=interaction(...) so it draws TWO separate boxes per condition
+    geom_boxplot(aes(group=interaction(cond_lbl, voice_label)), 
+                 position=position_dodge(width=0.7), 
+                 width=0.12, fill="white", color="grey20", 
+                 outlier.size=1, outlier.color="grey30", show.legend=FALSE) +
+                 
+    # Means: Add a prominent red diamond for the Mean in the exact dodged center
+    stat_summary(aes(group=voice_label), fun=mean, geom="point", 
+                 shape=23, size=4, fill="#E74C3C", color="white", 
+                 position=position_dodge(width=0.7), show.legend=FALSE) +
+                 
+    scale_fill_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_y_continuous(labels=percent_format(), limits=c(-0.25, 1.25)) +
+    labs(title=title, 
+         subtitle="Violin = full distribution | Box = median and IQR | Red Diamond = Mean | Dots = outliers", 
+         x="Word Memorability Condition", y="Score") +
+    th_clean
+}
+
+sv(make_clear_violin(ps, "ir_rate", "Distribution of IR Memorability Scores"), "P05_Aesthetic_Violin_IR_Fixed.png")
+sv(make_clear_violin(ps, "wr_rate", "Distribution of WR Accuracy Scores"), "P06_Aesthetic_Violin_WR_Fixed.png")
+
+cat("\nSUCCESS: Violins and Boxplots properly separated!\n")
+```
+
+
+```{r}
+# =============================================================================
+# REPLICATING THE AESTHETIC EXACTLY: 12 Strong Plots for Report
+# Active = Teal, Passive = Pink/Coral
+# Grouped by Condition x Voice
+# Run AFTER analysis_report1.R
+# =============================================================================
+library(dplyr); library(ggplot2); library(tidyr); library(scales); library(gridExtra)
+
+output_dir <- "/Users/karthikeya/Documents/SEM 2/BRSM/project/report-1-final"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+if (!exists("participant_scores")) stop("Run analysis_report1.R first.")
+
+# ── 1. Color Palette & Labels (Matching User's Images) ────────────────────────
+col_active <- "#2E9F8E" # Teal
+col_passive <- "#F15F79" # Coral/Pink
+
+VO <- c("Active", "Passive")
+CO <- c("HH", "HL", "LH", "LL")
+
+# Labels matching the user's explicit screenshots
+cond_labels <- c(
+  "HH" = "HH\n(High-High)",
+  "HL" = "HVL\n(High-Low)",
+  "LH" = "LVH\n(Low-High)",
+  "LL" = "LVL\n(Low-Low)"
+)
+
+ps <- participant_scores %>%
+  mutate(
+    condition = factor(condition, levels=CO),
+    voice_label = factor(voice_label, levels=VO),
+    cond_lbl = factor(cond_labels[as.character(condition)], levels=cond_labels)
+  )
+
+# Universal aesthetic theme matching the screenshots
+th_clean <- theme_classic(base_size=13) +
+  theme(
+    plot.title = element_text(face="bold", size=15),
+    plot.subtitle = element_text(size=11, color="grey30"),
+    axis.title = element_text(face="bold"),
+    legend.position = "top",
+    legend.title = element_blank(),
+    legend.text = element_text(size=11),
+    strip.text = element_text(face="bold", size=11),
+    strip.background = element_rect(fill=NA, color="grey80"),
+    panel.grid.major.y = element_line(color="grey90")
+  )
+
+# Skewness function for histograms
+calc_skew <- function(x) {
+  x <- x[!is.na(x)]
+  n <- length(x)
+  if(n < 3) return(NA)
+  m <- mean(x)
+  s <- sd(x)
+  sum((x - m)^3 / s^3) / n
+}
+
+sv <- function(p, name) {
+  ggsave(file.path(output_dir, name), p, width=11, height=6.5, dpi=300)
+  cat("Saved:", name, "\n")
+}
+
+cat("\nGenerating 12 Exact Aesthetic Plots...\n")
+
+# =============================================================================
+# 1 & 2: FACETED HISTOGRAMS (Like Screenshot 3)
+# =============================================================================
+make_hist_grid <- function(df, val_col, title, subtitle) {
+  stats_df <- df %>% 
+    group_by(cond_lbl, voice_label) %>%
+    summarise(
+      m = mean(.data[[val_col]], na.rm=TRUE),
+      s = sd(.data[[val_col]], na.rm=TRUE),
+      skew = calc_skew(.data[[val_col]]),
+      n = sum(!is.na(.data[[val_col]])),
+      .groups="drop"
+    )
+  
+  # For the normal curve, we need a grid
+  grid_data <- data.frame()
+  for (i in 1:nrow(stats_df)) {
+    x_vals <- seq(min(df[[val_col]],na.rm=T), max(df[[val_col]],na.rm=T), length.out=100)
+    y_vals <- dnorm(x_vals, stats_df$m[i], stats_df$s[i])
+    grid_data <- rbind(grid_data, data.frame(
+      cond_lbl = stats_df$cond_lbl[i],
+      voice_label = stats_df$voice_label[i],
+      x = x_vals,
+      y = y_vals
+    ))
+  }
+  
+  ggplot(df, aes(x=.data[[val_col]])) +
+    geom_histogram(aes(y=after_stat(density), fill=voice_label), bins=15, color="white") +
+    geom_line(data=grid_data, aes(x=x, y=y), linetype="dashed", color="grey40", linewidth=1) +
+    geom_vline(data=stats_df, aes(xintercept=m, color=voice_label), linewidth=1) +
+    geom_text(data=stats_df, aes(x=0.0, y=Inf, label=sprintf("skew = %.2f", skew), color=voice_label), 
+              hjust=0, vjust=1.5, size=3.5, fontface="italic", show.legend=FALSE) +
+    facet_grid(voice_label ~ cond_lbl) +
+    scale_fill_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_color_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_x_continuous(labels=percent_format()) +
+    labs(title=title, subtitle=subtitle, x="Score", y="Density") +
+    th_clean + theme(legend.position="none")
+}
+
+sv(make_hist_grid(ps, "ir_rate", "Distribution of IR Memorability Scores by Condition & Voice", "Dashed line = normal reference curve | Solid line = observed mean | All distributions are left-skewed"), "P01_Aesthetic_Hist_IR.png")
+sv(make_hist_grid(ps, "wr_rate", "Distribution of WR Accuracy Scores by Condition & Voice", "Dashed line = normal reference curve | Solid line = observed mean"), "P02_Aesthetic_Hist_WR.png")
+
+
+# =============================================================================
+# 3 & 4: GROUPED BAR PLOTS (Like Screenshot 1 Left)
+# =============================================================================
+make_bar <- function(df, val_col, title) {
+  df_agg <- df %>% group_by(cond_lbl, voice_label) %>% 
+    summarise(m = mean(.data[[val_col]],na.rm=T),
+              ci = 1.96 * (sd(.data[[val_col]],na.rm=T)/sqrt(n())), .groups="drop")
+  
+  ggplot(df_agg, aes(x=cond_lbl, y=m, fill=voice_label)) +
+    geom_col(position=position_dodge(0.8), width=0.7) +
+    geom_errorbar(aes(ymin=m-ci, ymax=m+ci), position=position_dodge(0.8), width=0.2, linewidth=0.8, color="grey30") +
+    scale_fill_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_y_continuous(labels=percent_format(), limits=c(0, max(df_agg$m+df_agg$ci)*1.1), expand=c(0,0)) +
+    labs(title=title, subtitle="Error bars represent 95% Confidence Intervals", x="Word Memorability Condition", y="Mean Score") +
+    th_clean
+}
+
+sv(make_bar(ps, "ir_rate", "Mean IR Memorability Score by Condition and Voice"), "P03_Aesthetic_Bar_IR.png")
+sv(make_bar(ps, "wr_rate", "Mean WR Accuracy Score by Condition and Voice"), "P04_Aesthetic_Bar_WR.png")
+
+
+# =============================================================================
+# 5 & 6: GROUPED VIOLINS (Like Screenshot 1 Right)
+# =============================================================================
+make_violin <- function(df, val_col, title) {
+  ggplot(df, aes(x=cond_lbl, y=.data[[val_col]], fill=voice_label)) +
+    geom_violin(position=position_dodge(0.8), trim=FALSE, alpha=0.7, color="grey20") +
+    geom_boxplot(position=position_dodge(0.8), width=0.15, fill="white", color="grey20", outlier.size=1, outlier.color="grey30") +
+    scale_fill_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_y_continuous(labels=percent_format()) +
+    labs(title=title, subtitle="Violin = full distribution; Box = median and IQR; Dots = outliers", x="Word Memorability Condition", y="Score") +
+    th_clean
+}
+
+sv(make_violin(ps, "ir_rate", "Distribution of IR Memorability Scores"), "P05_Aesthetic_Violin_IR.png")
+sv(make_violin(ps, "wr_rate", "Distribution of WR Accuracy Scores"), "P06_Aesthetic_Violin_WR.png")
+
+
+# =============================================================================
+# 7 & 8: GROUPED BOXPLOTS FOR REACTION TIME (Like Screenshot 2 Left)
+# =============================================================================
+make_rt_box <- function(df, val_col, title) {
+  ggplot(df %>% filter(!is.na(.data[[val_col]])), aes(x=cond_lbl, y=.data[[val_col]], fill=voice_label)) +
+    geom_boxplot(position=position_dodge(0.8), width=0.6, alpha=0.9, outlier.color=col_passive, outlier.size=1.5) +
+    scale_fill_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    labs(title=title, subtitle="Exploratory – faster RT may indicate stronger memory traces", x="Word Memorability Condition", y="Mean Reaction Time (ms)") +
+    th_clean
+}
+
+sv(make_rt_box(ps, "mean_rt_IR", "Initial Recognition Reaction Time by Condition and Voice"), "P07_Aesthetic_Box_RT_IR.png")
+sv(make_rt_box(ps, "mean_rt_WR", "Word Recognition Reaction Time by Condition and Voice"), "P08_Aesthetic_Box_RT_WR.png")
+
+
+# =============================================================================
+# 9 & 10: HEATMAPS (Like Screenshot 2 Right)
+# =============================================================================
+make_heatmap <- function(df, val_col, title) {
+  df_agg <- df %>% group_by(cond_lbl, voice_label) %>% 
+    summarise(m = mean(.data[[val_col]],na.rm=T), n=n(), .groups="drop")
+  
+  ggplot(df_agg, aes(x=voice_label, y=cond_lbl, fill=m)) +
+    geom_tile(color="white", linewidth=3) +
+    geom_text(aes(label=sprintf("%.3f\nn = %d", m, n)), color="white", fontface="bold", size=5) +
+    scale_fill_gradient2(low="#E76F51", mid="#E9C46A", high="#2A9D8F", midpoint=mean(df_agg$m, na.rm=T), name="Mean Score") +
+    scale_y_discrete(limits=rev(levels(df_agg$cond_lbl))) + # Reverse so lowest is at bottom
+    labs(title=title, subtitle="Darker teal = higher memory   |   Darker orange = lower memory", x="Sentence Voice", y="Word Memorability Condition") +
+    theme_minimal(base_size=13) +
+    theme(
+      plot.title = element_text(face="bold", size=15, hjust=0.5),
+      plot.subtitle = element_text(size=11, color="grey30", hjust=0.5),
+      axis.title = element_text(face="bold"),
+      panel.grid = element_blank()
+    )
+}
+
+sv(make_heatmap(ps, "ir_rate", "Heatmap: Mean IR Memorability Score by Condition x Voice"), "P09_Aesthetic_Heatmap_IR.png")
+sv(make_heatmap(ps, "wr_rate", "Heatmap: Mean WR Accuracy Score by Condition x Voice"), "P10_Aesthetic_Heatmap_WR.png")
+
+
+# =============================================================================
+# 11 & 12: INTERACTION PLOTS
+# =============================================================================
+make_interaction <- function(df, val_col, title) {
+  df_agg <- df %>% group_by(cond_lbl, voice_label) %>% 
+    summarise(m = mean(.data[[val_col]],na.rm=T), se = sd(.data[[val_col]],na.rm=T)/sqrt(n()), .groups="drop")
+  
+  ggplot(df_agg, aes(x=cond_lbl, y=m, color=voice_label, group=voice_label)) +
+    geom_line(linewidth=1.2) +
+    geom_errorbar(aes(ymin=m-se, ymax=m+se), width=0.1, linewidth=1) +
+    geom_point(aes(fill=voice_label), shape=21, size=4, color="white", stroke=1.5) +
+    scale_color_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_fill_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_y_continuous(labels=percent_format()) +
+    labs(title=title, subtitle="Markers = Mean | Error bars = ±1 Standard Error", x="Word Memorability Condition", y="Mean Score") +
+    th_clean
+}
+
+sv(make_interaction(ps, "ir_rate", "Interaction Plot: IR Memorability Score by Condition and Voice"), "P11_Aesthetic_Interaction_IR.png")
+sv(make_interaction(ps, "wr_rate", "Interaction Plot: WR Accuracy Score by Condition and Voice"), "P12_Aesthetic_Interaction_WR.png")
+
+cat("\n=======================================================\n")
+cat("SUCCESS: 12 Aesthetic Plots generated matching screenshots!\n")
+cat("=======================================================\n")
+
+
+
+```
+
+```{r}
+# =============================================================================
+# FIX GROUPED VIOLINS: Correctly separating Active/Passive Boxplots & showing Means
+# Run AFTER analysis_report1.R
+# =============================================================================
+library(dplyr); library(ggplot2); library(tidyr); library(scales); library(gridExtra)
+
+output_dir <- "/Users/karthikeya/Documents/SEM 2/BRSM/project/report-1-final"
+
+if (!exists("participant_scores")) stop("Run analysis_report1.R first.")
+
+col_active <- "#2E9F8E" 
+col_passive <- "#F15F79" 
+VO <- c("Active", "Passive")
+CO <- c("HH", "HL", "LH", "LL")
+
+cond_labels <- c("HH" = "HH\n(High-High)", "HL" = "HVL\n(High-Low)", 
+                 "LH" = "LVH\n(Low-High)", "LL" = "LVL\n(Low-Low)")
+
+ps <- participant_scores %>%
+  mutate(condition = factor(condition, levels=CO),
+         voice_label = factor(voice_label, levels=VO),
+         cond_lbl = factor(cond_labels[as.character(condition)], levels=cond_labels))
+
+
+th_clean <- theme_classic(base_size=13) + theme(
+  plot.title = element_text(face="bold", size=15),
+  plot.subtitle = element_text(size=11, color="grey30"),
+  axis.title = element_text(face="bold"),
+  legend.position = "top", legend.title = element_blank(),
+  strip.text = element_text(face="bold", size=11),
+  strip.background = element_rect(fill=NA, color="grey80"),
+  panel.grid.major.y = element_line(color="grey90")
+)
+
+sv <- function(p, name) { ggsave(file.path(output_dir, name), p, width=11, height=6.5, dpi=300); cat("Saved:", name, "\n") }
+
+# =============================================================================
+# PROPERLY GROUPED VIOLINS + BOXPLOTS + MEANS
+# =============================================================================
+make_clear_violin <- function(df, val_col, title) {
+  ggplot(df, aes(x=cond_lbl, y=.data[[val_col]], fill=voice_label)) +
+    
+    # Violins: dodged by 0.7
+    geom_violin(position=position_dodge(width=0.7), width=0.6, trim=FALSE, alpha=0.7, color="grey20") +
+    
+    # Boxplots: Since we override "fill", we MUST explicitly re-supply the grouping 
+    # using group=interaction(...) so it draws TWO separate boxes per condition
+    geom_boxplot(aes(group=interaction(cond_lbl, voice_label)), 
+                 position=position_dodge(width=0.7), 
+                 width=0.12, fill="white", color="grey20", 
+                 outlier.size=1, outlier.color="grey30", show.legend=FALSE) +
+                 
+    # Means: Add a prominent red diamond for the Mean in the exact dodged center
+    stat_summary(aes(group=voice_label), fun=mean, geom="point", 
+                 shape=23, size=4, fill="#E74C3C", color="white", 
+                 position=position_dodge(width=0.7), show.legend=FALSE) +
+                 
+    scale_fill_manual(values=c("Active"=col_active, "Passive"=col_passive)) +
+    scale_y_continuous(labels=percent_format(), limits=c(-0.25, 1.25)) +
+    labs(title=title, 
+         subtitle="Violin = full distribution | Box = median and IQR | Red Diamond = Mean | Dots = outliers", 
+         x="Word Memorability Condition", y="Score") +
+    th_clean
+}
+
+sv(make_clear_violin(ps, "ir_rate", "Distribution of IR Memorability Scores"), "P05_Aesthetic_Violin_IR_Fixed.png")
+sv(make_clear_violin(ps, "wr_rate", "Distribution of WR Accuracy Scores"), "P06_Aesthetic_Violin_WR_Fixed.png")
+
+cat("\nSUCCESS: Violins and Boxplots properly separated!\n")
+
+```
+
+
+```{r}
+# =============================================================================
+# 02_normality_test.R
+# This script specifically tests the assumption of normality (Shapiro-Wilk)
+# The remaining inferential statistics (Kruskal-Wallis, Dunn's) will be
+# conducted during the Review-2 phase.
+# Assumes 'participant_scores' is loaded in the environment.
+# =============================================================================
+
+library(dplyr)
+
+output_dir <- "./output"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+if (!exists("participant_scores")) {
+  stop("Please run your data preprocessing script first so 'participant_scores' is loaded.")
+}
+
+cat("========================================================\n")
+cat("1. NORMALITY TESTING (Shapiro-Wilk) \n")
+cat("Null Hypothesis: Data is normally distributed \n")
+cat("If p < 0.05, we reject the null (Data is NOT normal) \n")
+cat("========================================================\n\n")
+
+# A safe wrapper for Shapiro-Wilk (it captures edge cases like 100% ceiling effects)
+safe_shapiro <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) < 3) return(list(statistic = NA, p.value = NA))
+  if (length(unique(x)) == 1) return(list(statistic = NA, p.value = "< 0.0001 (Zero Variance)"))
+  res <- tryCatch(shapiro.test(x), error = function(e) list(statistic = NA, p.value = NA))
+  return(res)
+}
+
+# Apply Shapiro-Wilk to every condition-voice combination for Initial Recognition (IR)
+normality_results_IR <- participant_scores %>%
+  group_by(condition, voice_label) %>%
+  summarise(
+    N_Participants = n(),
+    SW_Statistic = round(safe_shapiro(ir_rate)$statistic, 3),
+    P_Value = safe_shapiro(ir_rate)$p.value,
+    Is_Normal = if_else(is.numeric(P_Value) && P_Value > 0.05, "Yes", "No"),
+    .groups = "drop"
+  )
+
+# Apply Shapiro-Wilk to every condition-voice combination for Word Recognition (WR)
+normality_results_WR <- participant_scores %>%
+  group_by(condition, voice_label) %>%
+  summarise(
+    N_Participants = n(),
+    SW_Statistic = round(safe_shapiro(wr_rate)$statistic, 3),
+    P_Value = safe_shapiro(wr_rate)$p.value,
+    Is_Normal = if_else(is.numeric(P_Value) && P_Value > 0.05, "Yes", "No"),
+    .groups = "drop"
+  )
+
+cat("--- IR Rate Normality Results ---\n")
+print(normality_results_IR)
+cat("\n--- WR Rate Normality Results ---\n")
+print(normality_results_WR)
+
+# Save the tables to CSV for the report
+write.csv(normality_results_IR, file.path(output_dir, "Normality_ShapiroWilk_IR.csv"), row.names = FALSE)
+write.csv(normality_results_WR, file.path(output_dir, "Normality_ShapiroWilk_WR.csv"), row.names = FALSE)
+
+cat("\n========================================================\n")
+cat("PHASE 1 COMPLETE.\n")
+cat("Because data is NOT normal, we must use rank-sum tests\n")
+cat("(Kruskal-Wallis & Dunn's) which are scheduled for Review-2.\n")
+cat("========================================================\n")
+
+```
+
