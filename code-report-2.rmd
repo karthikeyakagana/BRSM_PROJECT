@@ -1,0 +1,3744 @@
+---
+title: "Sentence Memorability"
+author: "Team Delta"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 3
+    number_sections: true
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+# ─────────────────────────────────────────────────────────────────────────────
+# Global chunk options
+# echo   = TRUE  → show code in the knitted document
+# warning/message = FALSE → suppress package load noise in the output
+# ─────────────────────────────────────────────────────────────────────────────
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 10,
+  fig.height = 6,
+  fig.align  = "center"
+)
+```
+
+
+```{r packages}
+# ─────────────────────────────────────────────────────────────────────────────
+# Install any missing packages silently, then load them.
+# We use suppressPackageStartupMessages() to keep the output clean.
+# ─────────────────────────────────────────────────────────────────────────────
+required_pkgs <- c(
+  "dplyr",       # Data wrangling (filter, mutate, group_by, summarise, …)
+  "tidyr",       # Reshaping data (pivot_longer, pivot_wider)
+  "ggplot2",     # Grammar-of-graphics plotting
+  "readr",       # Fast CSV reading (read_csv)
+  "stringr",     # String manipulation (str_extract, str_detect, …)
+  "purrr",       # Functional tools (map_dfr to read many files into one df)
+  "scales",      # Axis label helpers (percent_format)
+  "gridExtra",   # Arrange multiple ggplot objects side-by-side
+  "ggpubr",      # Publication-ready ggplot helpers (ggarrange, stat_compare_means)
+  "knitr",       # kable() for nice tables in the knitted document
+  "kableExtra"   # Extra formatting for kable tables
+)
+
+for (pkg in required_pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cran.rstudio.com/")
+  }
+}
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(readr)
+  library(stringr)
+  library(purrr)
+  library(scales)
+  library(gridExtra)
+  library(ggpubr)
+  library(knitr)
+  library(kableExtra)
+})
+
+cat("All packages loaded successfully.\n")
+```
+
+
+```{r paths}
+# ─────────────────────────────────────────────────────────────────────────────
+# UPDATE THESE TWO PATHS to match your machine before knitting.
+# log_dir    → folder containing all the raw .log (CSV) files
+# output_dir → folder where CSVs and plots will be saved
+# ─────────────────────────────────────────────────────────────────────────────
+log_dir    <- "/Users/karthikeya/Documents/SEM 2/BRSM/project/Final review/NewLogsAnonymized"
+output_dir <- "/Users/karthikeya/Documents/SEM 2/BRSM/project/Final review/outputs"
+
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+cat("Output directory:", output_dir, "\n")
+```
+
+
+---
+
+
+```{r load-logs}
+# ─────────────────────────────────────────────────────────────────────────────
+# Each participant has one .log file.  We use purrr::map_dfr() to:
+#   1. list every .log file in log_dir
+#   2. read each one as a CSV (all columns as character to avoid type clashes)
+#   3. row-bind them all into a single data frame  (raw_data)
+#
+# tryCatch() means a single unreadable file won't crash the whole load.
+# ─────────────────────────────────────────────────────────────────────────────
+log_files <- list.files(log_dir, pattern = "\\.log$", full.names = TRUE)
+cat("Log files found:", length(log_files), "\n")
+
+raw_data <- map_dfr(log_files, function(f) {
+  tryCatch(
+    read_csv(f,
+             col_types  = cols(.default = "c"),   # read everything as text first
+             show_col_types = FALSE,
+             na         = c("N/A", "NA", "")),
+    error = function(e) {
+      cat("  WARNING: Could not read", basename(f), "—", e$message, "\n")
+      NULL
+    }
+  )
+})
+
+# make.names() converts "Accuracy IR" → "Accuracy.IR", removes spaces/special chars
+names(raw_data) <- make.names(names(raw_data))
+
+cat("Total rows loaded :", nrow(raw_data), "\n")
+cat("Columns           :", paste(names(raw_data), collapse = ", "), "\n")
+```
+
+
+---
+
+
+```{r parse-clean}
+# ─────────────────────────────────────────────────────────────────────────────
+# RENAME  — give every column a clean, consistent snake_case name.
+# MUTATE  — convert columns to the correct R data type:
+#             * participant_id → integer
+#             * timestamp      → numeric (Unix ms)
+#             * is_target / is_validation / is_repeat → logical (TRUE/FALSE)
+#             * accuracy_IR / WR, rt_IR / WR → numeric
+#
+# STIMULUS PARSING:
+#   Stimuli look like  HVL_144_A  or  LVH_7_P
+#   stim_prefix = leading letters before first "_"   (e.g. "HVL")
+#   stim_id     = number between two underscores     (e.g. "144")
+#   stim_voice  = final letter A or P                (e.g. "A")
+#
+# CONDITION MAPPING:
+#   The main-experiment prefixes (HVL, LVH, LVL) are renamed to shorter codes
+#   that match the design matrix used throughout the analysis.
+#     HH  → HH   (High subject, High object)
+#     HVL → HL   (High subject, Low  object)
+#     LVH → LH   (Low  subject, High object)
+#     LVL → LL   (Low  subject, Low  object)
+#     HF  → FILLER (distractor sentence)
+#
+# EVENT_TYPE — a factor-like categorisation of the raw Event string, used
+#   later to separate IR presses from WR presses from validation events, etc.
+# ─────────────────────────────────────────────────────────────────────────────
+
+data <- raw_data %>%
+  rename(
+    participant_id = participant_ID,
+    timestamp      = Timestamp,
+    event          = Event,
+    stimulus       = Stimulus,
+    is_target      = isTarget,
+    is_validation  = isValidation,
+    is_repeat      = isRepeat,
+    button         = Button,
+    accuracy_IR    = Accuracy.IR,
+    accuracy_WR    = Accuracy.WR,
+    rt_IR          = Reaction_time_IR,
+    rt_WR          = Reaction_time_WR,
+    cr_IR          = CR_IR,
+    cr_WR          = CR_WR
+  ) %>%
+  mutate(
+    participant_id = as.integer(participant_id),
+    timestamp      = as.numeric(timestamp),
+    # The log stores "true" / "" for Boolean columns
+    is_target     = (!is.na(is_target)     & is_target     == "true"),
+    is_validation = (!is.na(is_validation) & is_validation == "true"),
+    is_repeat     = (!is.na(is_repeat)     & is_repeat     == "true"),
+    accuracy_IR    = suppressWarnings(as.numeric(accuracy_IR)),
+    accuracy_WR    = suppressWarnings(as.numeric(accuracy_WR)),
+    rt_IR          = suppressWarnings(as.numeric(rt_IR)),
+    rt_WR          = suppressWarnings(as.numeric(rt_WR))
+  ) %>%
+  mutate(
+    # ── Parse stimulus ID components ──────────────────────────────────────────
+    # "^[A-Z]+"   captures letters at the start (e.g. HVL, HH, HF)
+    stim_prefix = str_extract(stimulus, "^[A-Z]+(?=_)"),
+    # "(?<=_)\\d+(?=_)" captures digits between two underscores (e.g. 144)
+    stim_id     = str_extract(stimulus, "(?<=_)\\d+(?=_)"),
+    # "[AP]$"     captures the final letter A or P
+    stim_voice  = str_extract(stimulus, "[AP]$"),
+    
+    stim_id     = as.integer(stim_id),
+    
+    sentence_id = paste0(stim_prefix, "_", stim_id),
+
+
+    # ── Map raw prefixes → analysis condition codes ───────────────────────────
+    condition = case_when(
+      stim_prefix == "HH"  ~ "HH",
+      stim_prefix == "HVL" ~ "HL",
+      stim_prefix == "LVH" ~ "LH",
+      stim_prefix == "LVL" ~ "LL",
+      stim_prefix == "HF"  ~ "FILLER",
+      TRUE                 ~ NA_character_
+    ),
+    voice_label = case_when(
+      stim_voice == "A" ~ "Active",
+      stim_voice == "P" ~ "Passive",
+      TRUE              ~ NA_character_
+    ),
+    # Combined label used in plots  (e.g. "HH_Active")
+    condition_voice = if_else(
+      !is.na(condition) & !is.na(voice_label) & condition != "FILLER",
+      paste0(condition, "_", voice_label),
+      NA_character_
+    ),
+
+    # ── Event classification ──────────────────────────────────────────────────
+    is_practice = str_detect(event, "^Practice"),
+    event_type  = case_when(
+      str_detect(event, "^Practice")          ~ "Practice",
+      event == "gap_time"                     ~ "Gap",
+      event == "Rest Phase started"           ~ "Rest",
+      event == "Sentence shown"               ~ "Sentence_Shown",
+      event == "IR pressed"                   ~ "IR",
+      event == "WR pressed"                   ~ "WR",
+      event == "Validation IR pressed"        ~ "Validation_IR",
+      event == "Validation Wrong IR pressed"  ~ "Validation_Wrong_IR",
+      event == "Validation Missed"            ~ "Validation_Missed",
+      event == "Missed"                       ~ "Missed",
+      TRUE                                    ~ "Other"
+    )
+  )
+
+cat("Unique participants :", n_distinct(data$participant_id), "\n")
+cat("\nEvent type breakdown:\n")
+print(table(data$event_type))
+```
+
+---
+
+# Step 3 — Assign block numbers
+
+```{r block-assignment}
+# ─────────────────────────────────────────────────────────────────────────────
+# The experiment has 3 blocks separated by rest periods.
+# Strategy:
+#   1. Sort rows chronologically within each participant.
+#   2. Detect "Rest Phase started" events — each one increments the block counter.
+#   3. Rows BEFORE the first Rest get block_num = 1 (cumsum starts at 0, +1 → 1).
+#   4. Clamp to 3 in case of any stray extra rest events.
+# ─────────────────────────────────────────────────────────────────────────────
+data <- data %>%
+  arrange(participant_id, timestamp) %>%
+  group_by(participant_id) %>%
+  mutate(
+    block_num = cumsum(event == "Rest Phase started") + 1L,
+    block_num = pmin(block_num, 3L)
+  ) %>%
+  ungroup()
+
+cat("Target sentence counts per block (non-practice, is_target):\n")
+data %>%
+  filter(!is_practice, event_type == "Sentence_Shown", is_target) %>%
+  count(block_num) %>%
+  print()
+```
+
+---
+
+# Step 4 — Exclusion criteria (validation check)
+
+```{r exclusion}
+# ─────────────────────────────────────────────────────────────────────────────
+# EXCLUSION RULE (per participant × block):
+#
+#   A block PASSES when:
+#     Correct_Validation_IR  >  (Wrong_Validation_IR / 2) + Missed_Validation_IR
+#
+# Where ALL terms come ONLY from VALIDATION trials (isValidation == TRUE).
+#
+# Definitions:
+#   Correct_Validation_IR  = Spacebar pressed on a validation repeat   (event_type == "Validation_IR")
+#   Wrong_Validation_IR    = Spacebar pressed on a non-repeat trial    (event_type == "Validation_Wrong_IR")
+#   Missed_Validation_IR   = No press on a validation repeat           (event_type == "Validation_Missed")
+#
+# Rationale: Validation trials use obvious filler repeats.
+#   * Hits    → attentive
+#   * Misses  → inattentive (heavily penalised)
+#   * Wrong   → impulsive (halved, less severe than a miss)
+# ─────────────────────────────────────────────────────────────────────────────
+validation_summary <- data %>%
+  # FIX: "Validation Wrong IR pressed" has isValidation=blank in the log,
+  # so filtering on is_validation==TRUE silently drops all wrong IR events.
+  # We use event_type (derived from the Event string) instead, which captures
+  # all three validation event types correctly regardless of the flag.
+  filter(!is_practice,
+         event_type %in% c("Validation_IR", "Validation_Wrong_IR", "Validation_Missed")) %>%
+  group_by(participant_id, block_num) %>%
+  summarise(
+    correct_val_IR = sum(event_type == "Validation_IR",       na.rm = TRUE),
+    wrong_IR       = sum(event_type == "Validation_Wrong_IR", na.rm = TRUE),
+    missed_IR      = sum(event_type == "Validation_Missed",   na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    threshold    = (wrong_IR / 2) + missed_IR,
+    block_passes = correct_val_IR > threshold
+  )
+
+# ── Summary counts ────────────────────────────────────────────────────────────
+n_total  <- nrow(validation_summary)
+n_pass   <- sum(validation_summary$block_passes)
+n_fail   <- n_total - n_pass
+
+cat(sprintf("Total participant-blocks evaluated : %d\n", n_total))
+cat(sprintf("Passing blocks                     : %d (%.1f%%)\n", n_pass, 100*n_pass/n_total))
+cat(sprintf("Failing blocks                     : %d (%.1f%%)\n", n_fail, 100*n_fail/n_total))
+
+# Participant-level summary
+part_pass <- validation_summary %>%
+  group_by(participant_id) %>%
+  summarise(any_pass = any(block_passes), all_fail = all(!block_passes))
+
+cat(sprintf("\nParticipants with ALL blocks failing  : %d\n", sum(part_pass$all_fail)))
+cat(sprintf("Participants with ≥1 passing block    : %d\n", sum(part_pass$any_pass)))
+
+# ── Save and join back ────────────────────────────────────────────────────────
+write.csv(validation_summary, file.path(output_dir, "validation_summary.csv"), row.names = FALSE)
+
+# Attach block_passes flag to main data so every row knows if its block passed
+data <- data %>%
+  left_join(
+    validation_summary %>% select(participant_id, block_num, block_passes),
+    by = c("participant_id", "block_num")
+  )
+
+# ── Print a readable table ────────────────────────────────────────────────────
+head(validation_summary, 30)
+  
+
+```
+
+
+---
+
+```{r}
+# Step 5 — Extract IR events 
+
+# ── Step A: All repeated target sentences shown in passing blocks ─────────────
+repeated_shown <- data %>%
+  filter(
+    !is_practice,
+    event_type   == "Sentence_Shown",
+    is_target    == TRUE,
+    is_repeat    == TRUE,
+    block_passes == TRUE,
+    condition    %in% c("HH", "HL", "LH", "LL")
+  ) %>%
+  select(
+    participant_id, block_num, timestamp,
+    stimulus, sentence_id,
+    condition, voice_label, condition_voice
+  )
+
+cat("Repeated targets shown (passing blocks):", nrow(repeated_shown), "\n")
+
+
+# ── Step B: IR presses (only actual presses, avoid duplicates) ───────────────
+ir_presses <- data %>%
+  filter(
+    !is_practice,
+    event_type   == "IR",
+    is_target    == TRUE,
+    is_repeat    == TRUE,
+    block_passes == TRUE,
+    condition    %in% c("HH", "HL", "LH", "LL")
+  ) %>%
+  select(
+    participant_id, sentence_id, timestamp,
+    accuracy_IR, rt_IR
+  ) %>%
+  arrange(participant_id, sentence_id, timestamp) %>%
+  group_by(participant_id, sentence_id, timestamp) %>%
+  slice(1) %>%   # remove exact duplicates if any
+  ungroup() %>%
+  mutate(did_press = TRUE)
+
+cat("IR press events found:", nrow(ir_presses), "\n")
+
+
+# ── Step C: Match presses to shown trials ──────────────────────
+ir_events <- repeated_shown %>%
+  left_join(
+    ir_presses,
+    by = c("participant_id", "sentence_id")
+  ) %>%
+  mutate(
+    # If no press → MISS
+    did_press   = if_else(is.na(did_press), FALSE, TRUE),
+    accuracy_IR = if_else(did_press, as.integer(accuracy_IR), 0L),
+    hit         = (accuracy_IR == 1L)
+  )
+
+cat("Total IR trials (hits + misses):", nrow(ir_events), "\n")
+cat("Overall IR hit rate (corrected):",
+    round(mean(ir_events$hit, na.rm = TRUE), 3), "\n")
+
+cat("\nIR hit / miss breakdown:\n")
+print(table(Hit = ir_events$hit))
+```
+
+# Step 6 — Extract WR events
+
+```{r wr-events}
+# ─────────────────────────────────────────────────────────────────────────────
+# WR (Word Recognition) rows already exist in the log whenever the participant
+# pressed Yes/No after recognising a sentence.
+# accuracy_WR is pre-computed in the log:
+#   * Same-wording repeat (A→A or P→P) : correct = "Yes"  → accuracy_WR = 1
+#   * Transformed repeat  (A→P or P→A) : correct = "No"   → accuracy_WR = 1
+#
+# We do NOT need to recompute accuracy_WR.
+#
+# We keep only: non-practice, target repeats, passing blocks, no fillers.
+# Validation WR events are IGNORED — they are not part of the memory analysis.
+# ─────────────────────────────────────────────────────────────────────────────
+wr_events <- data %>%
+  filter(
+    !is_practice,
+    is_target    == TRUE,
+    is_repeat    == TRUE,
+    block_passes == TRUE,
+    condition    %in% c("HH", "HL", "LH", "LL"),
+    event_type   == "WR"
+  ) %>%
+  select(participant_id, block_num, stimulus, stim_prefix, stim_id,
+         condition, voice_label, condition_voice, accuracy_WR, rt_WR)
+
+cat("WR events extracted             :", nrow(wr_events), "\n")
+cat("Overall WR correct rate         :", round(mean(wr_events$accuracy_WR, na.rm = TRUE), 3), "\n")
+```
+
+```{r}
+# Step 7 — False alarm rate 
+
+# ── Step A ─────────────────────────────────────────────────────────────
+first_shown <- data %>%
+  filter(
+    !is_practice,
+    event_type   == "Sentence_Shown",
+    is_target    == TRUE,
+    is_repeat    == FALSE,
+    block_passes == TRUE,
+    condition    %in% c("HH", "HL", "LH", "LL")
+  ) %>%
+  select(participant_id, block_num, sentence_id,
+         condition, voice_label, condition_voice)
+
+cat("First-presentation targets shown:", nrow(first_shown), "\n")
+
+
+# ── Step B ─────────────────────────────────────────────────────────────
+fa_presses <- data %>%
+  filter(
+    !is_practice,
+    event_type   == "IR",
+    is_target    == TRUE,
+    is_repeat    == FALSE,
+    block_passes == TRUE,
+    condition    %in% c("HH", "HL", "LH", "LL")
+  ) %>%
+  select(participant_id, sentence_id, accuracy_IR) %>%
+  group_by(participant_id, sentence_id) %>%
+  slice(1) %>%
+  ungroup() %>%
+  mutate(false_alarm = (accuracy_IR == 0))
+
+cat("False alarm press events found:", nrow(fa_presses), "\n")
+
+
+# ── Step C ─────────────────────────────────────────────────────────────
+fa_events <- first_shown %>%
+  left_join(fa_presses, by = c("participant_id", "sentence_id")) %>%
+  mutate(false_alarm = if_else(is.na(false_alarm), FALSE, false_alarm))
+
+cat("Overall false alarm rate:",
+    round(mean(fa_events$false_alarm), 3), "\n")
+```
+
+
+# Step 8 — Per-participant scores
+
+```{r participant-scores}
+# ─────────────────────────────────────────────────────────────────────────────
+# For each participant × condition × voice we calculate:
+#
+#   ir_rate     = proportion of repeated targets correctly recognised  (hit rate)
+#   fa_rate     = proportion of first-presentation targets falsely triggered
+#   corrected   = ir_rate − fa_rate
+#                 (signal-detection style correction for response bias)
+#   wr_rate     = proportion of WR trials answered correctly
+#
+# CORRECTED MEMORABILITY is the primary DV for the Kruskal-Wallis test.
+# It removes the contribution of a participant's general "button-happy" tendency.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# IR hit rate per participant × condition × voice
+participant_ir <- ir_events %>%
+  group_by(participant_id, condition, voice_label, condition_voice) %>%
+  summarise(
+    n_ir_trials = n(),
+    n_hits      = sum(hit, na.rm = TRUE),
+    ir_rate     = mean(hit, na.rm = TRUE),
+    mean_rt_IR  = mean(rt_IR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# False alarm rate per participant × condition × voice
+participant_fa <- fa_events %>%
+  group_by(participant_id) %>%
+  summarise(
+    n_fa_trials = n(),
+    n_fa        = sum(false_alarm, na.rm = TRUE),
+    fa_rate     = mean(false_alarm, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# WR accuracy per participant × condition × voice
+participant_wr <- wr_events %>%
+  group_by(participant_id, condition, voice_label, condition_voice) %>%
+  summarise(
+    n_wr_trials  = n(),
+    n_wr_correct = sum(accuracy_WR, na.rm = TRUE),
+    wr_rate      = mean(accuracy_WR, na.rm = TRUE),
+    mean_rt_WR   = mean(rt_WR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Merge all three
+participant_scores <- participant_ir %>%
+  left_join(participant_fa, by = c("participant_id")) %>%
+  left_join(participant_wr, by = c("participant_id", "condition", "voice_label", "condition_voice")) %>%
+  mutate(
+    # Corrected memorability score (clamp to [0,1] range to avoid negative scores from noise)
+    corrected_mem = ir_rate - fa_rate
+  )
+
+write.csv(participant_scores, file.path(output_dir, "participant_level_scores.csv"), row.names = FALSE)
+
+cat("Participant-level scores (first 12 rows):\n")
+participant_scores %>%
+  head(12) %>%
+  select(participant_id, condition, voice_label, n_ir_trials, ir_rate, fa_rate, corrected_mem, wr_rate) %>%
+  kable(digits = 3, caption = "Per-participant scores (sample)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+```
+
+
+# Step 9 — Per-sentence scores
+
+```{r sentence-scores}
+# ─────────────────────────────────────────────────────────────────────────────
+# A sentence-level memorability score = proportion of participants who
+# correctly recognised THAT sentence as "seen before".
+#
+# This is useful for:
+#   * Identifying ceiling/floor items
+#   * Item-level distributions within each condition
+#   * Checking whether voice transformation changes item-specific memorability
+# ─────────────────────────────────────────────────────────────────────────────
+sentence_ir <- ir_events %>%
+  group_by(stimulus,condition, voice_label, condition_voice) %>%
+  summarise(
+    n_participants = n(),
+    n_hits         = sum(hit, na.rm = TRUE),
+    ir_score       = mean(hit, na.rm = TRUE),
+    mean_rt_IR     = mean(rt_IR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+sentence_wr <- wr_events %>%
+  group_by(stimulus,condition, voice_label, condition_voice) %>%
+  summarise(
+    n_wr       = n(),
+    n_correct  = sum(accuracy_WR, na.rm = TRUE),
+    wr_score   = mean(accuracy_WR, na.rm = TRUE),
+    mean_rt_WR = mean(rt_WR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+sentence_scores <- sentence_ir %>%
+  left_join(sentence_wr, by = c("stimulus","condition","voice_label","condition_voice"))
+
+write.csv(sentence_scores, file.path(output_dir, "sentence_level_scores.csv"), row.names = FALSE)
+
+cat("Sentences per condition × voice:\n")
+print(table(sentence_scores$condition, sentence_scores$voice_label))
+```
+
+---
+
+```{r}
+# Step 10 — Descriptive statistics (FINAL WITH LABELS)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helper function
+# ─────────────────────────────────────────────────────────────────────────────
+desc_stats <- function(df, var, group_vars) {
+  df %>%
+    group_by(across(all_of(group_vars))) %>%
+    summarise(
+      N      = n(),
+      Mean   = round(mean(.data[[var]], na.rm = TRUE), 4),
+      SD     = round(sd(.data[[var]],   na.rm = TRUE), 4),
+      SE     = round(SD / sqrt(N),                     4),
+      Median = round(median(.data[[var]], na.rm = TRUE), 4),
+      Min    = round(min(.data[[var]], na.rm = TRUE),   4),
+      Max    = round(max(.data[[var]], na.rm = TRUE),   4),
+      .groups = "drop"
+    ) %>%
+    mutate(metric = var) %>%   # ✅ ADD THIS LINE
+    relocate(metric, .before = N)
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A. PRIMARY — Condition-only
+# ─────────────────────────────────────────────────────────────────────────────
+condition_scores <- participant_scores %>%
+  group_by(participant_id, condition) %>%
+  summarise(
+    corrected_mem = mean(corrected_mem, na.rm = TRUE),
+    ir_rate       = mean(ir_rate, na.rm = TRUE),
+    wr_rate       = mean(wr_rate, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+condition_desc <- desc_stats(condition_scores, "corrected_mem", c("condition"))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# B. Condition × Voice
+# ─────────────────────────────────────────────────────────────────────────────
+corrected_desc <- desc_stats(
+  participant_scores,
+  "corrected_mem_I",
+  c("condition", "voice_label")
+)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# C. IR
+# ─────────────────────────────────────────────────────────────────────────────
+ir_desc <- desc_stats(
+  participant_scores,
+  "ir_rate",
+  c("condition", "voice_label")
+)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# D. WR
+# ─────────────────────────────────────────────────────────────────────────────
+wr_desc <- desc_stats(
+  participant_scores,
+  "wr_rate",
+  c("condition", "voice_label")
+)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# E. FA (with label added)
+# ─────────────────────────────────────────────────────────────────────────────
+fa_desc <- participant_scores %>%
+  group_by(participant_id) %>%
+  slice(1) %>%
+  ungroup() %>%
+  summarise(
+    N      = n(),
+    Mean   = round(mean(fa_rate, na.rm = TRUE), 4),
+    SD     = round(sd(fa_rate,   na.rm = TRUE), 4),
+    SE     = round(sd(fa_rate,   na.rm = TRUE) / sqrt(n()), 4),
+    Median = round(median(fa_rate, na.rm = TRUE), 4),
+    Min    = round(min(fa_rate, na.rm = TRUE), 4),
+    Max    = round(max(fa_rate, na.rm = TRUE), 4)
+  ) %>%
+  mutate(metric = "fa_rate") %>%
+  relocate(metric)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SAVE OUTPUTS
+# ─────────────────────────────────────────────────────────────────────────────
+write.csv(condition_desc, file.path(output_dir, "Condition_descriptive_stats.csv"), row.names = FALSE)
+write.csv(corrected_desc, file.path(output_dir, "Condition_Voice_descriptive_stats.csv"), row.names = FALSE)
+write.csv(ir_desc,        file.path(output_dir, "IR_descriptive_stats.csv"), row.names = FALSE)
+write.csv(wr_desc,        file.path(output_dir, "WR_descriptive_stats.csv"), row.names = FALSE)
+write.csv(fa_desc,        file.path(output_dir, "FA_descriptive_stats.csv"), row.names = FALSE)
+```
+
+
+# Step 11 — Overall study summary
+
+```{r overall-summary}
+# ─────────────────────────────────────────────────────────────────────────────
+# One-page snapshot of the entire dataset — useful for the methods section.
+# ─────────────────────────────────────────────────────────────────────────────
+overall <- data.frame(
+  Metric = c(
+    "Total log files loaded",
+    "Total unique participants",
+    "Participant-blocks evaluated",
+    "Blocks passing validation",
+    "Blocks failing validation",
+    "Participants with ALL blocks failing",
+    "Total IR trials analysed",
+    "Total WR trials analysed",
+    "Overall IR hit rate",
+    "Overall false alarm rate",
+    "Overall corrected memorability",
+    "Overall WR accuracy"
+  ),
+  Value = c(
+    length(log_files),
+    n_distinct(data$participant_id),
+    nrow(validation_summary),
+    sum(validation_summary$block_passes),
+    sum(!validation_summary$block_passes),
+    sum(part_pass$all_fail),
+    nrow(ir_events),
+    nrow(wr_events),
+    round(mean(ir_events$hit, na.rm = TRUE), 3),
+    round(mean(fa_events$false_alarm, na.rm = TRUE), 3),
+    round(
+      participant_scores %>%
+          group_by(participant_id) %>%
+          summarise(cm = mean(corrected_mem, na.rm = TRUE), .groups = "drop") %>%
+          pull(cm) %>%
+          mean(na.rm = TRUE),
+        3
+    ),
+    round(mean(wr_events$accuracy_WR, na.rm = TRUE), 3)
+  )
+)
+
+write.csv(overall, file.path(output_dir, "overall_summary.csv"), row.names = FALSE)
+
+overall %>%
+  kable(caption = "Overall study summary") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+```
+
+---
+
+
+```{r}
+# Should equal nrow(repeated_shown) exactly
+cat("IR trials == repeated shown:", nrow(ir_events) == nrow(repeated_shown), "\n")
+```
+# Step 13 — Visualisations
+
+```{r plot-setup}
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared constants used across all plots
+# ─────────────────────────────────────────────────────────────────────────────
+COL_ACTIVE  <- "#2E9F8E"   # Teal — Active voice
+COL_PASSIVE <- "#F15F79"   # Coral — Passive voice
+
+COND_ORDER  <- c("HH", "HL", "LH", "LL")
+VOICE_ORDER <- c("Active", "Passive")
+
+COND_LABELS <- c(
+  "HH" = "HH\n(High-High)",
+  "HL" = "HVL\n(High-Low)",
+  "LH" = "LVH\n(Low-High)",
+  "LL" = "LVL\n(Low-Low)"
+)
+
+# Prepare a plotting copy with factors already levelled
+ps <- participant_scores %>%
+  filter(!is.na(condition), !is.na(voice_label)) %>%
+  mutate(
+    condition   = factor(condition,   levels = COND_ORDER),
+    voice_label = factor(voice_label, levels = VOICE_ORDER),
+    cond_lbl    = factor(COND_LABELS[as.character(condition)],
+                         levels = COND_LABELS)
+  )
+
+# Master theme
+th <- theme_classic(base_size = 13) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 14),
+    plot.subtitle    = element_text(size = 10, colour = "grey30"),
+    axis.title       = element_text(face = "bold"),
+    legend.position  = "top",
+    legend.title     = element_blank(),
+    strip.text       = element_text(face = "bold"),
+    strip.background = element_rect(fill = NA, colour = "grey80"),
+    panel.grid.major.y = element_line(colour = "grey90")
+  )
+
+plots_dir <- file.path(output_dir, "plots")
+dir.create(plots_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Helper to save a plot and also display it inline
+sv <- function(p, name) {
+  ggsave(file.path(plots_dir, name), p, width = 11, height = 6.5, dpi = 300)
+  cat("Saved:", name, "\n")
+  p    # return so knitr shows it inline
+}
+```
+
+## Plot 1 — Grouped bar chart: Corrected memorability
+
+```{r plot-bar-corrected}
+# ─────────────────────────────────────────────────────────────────────────────
+# BEST OVERVIEW PLOT.
+# Each bar = mean corrected memorability for one condition × voice cell.
+# Error bars = 95% CI  (1.96 × SE).
+#
+# Why corrected memorability rather than raw hit rate?
+#   It accounts for individual response bias — a participant who presses
+#   Spacebar frequently will have higher hit rates AND higher false alarm rates;
+#   subtracting FA removes that bias.
+# ─────────────────────────────────────────────────────────────────────────────
+p1_data <- ps %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    m  = mean(corrected_mem, na.rm = TRUE),
+    ci = 1.96 * sd(corrected_mem, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+
+p1 <- ggplot(p1_data, aes(x = cond_lbl, y = m, fill = voice_label)) +
+  geom_col(position = position_dodge(0.8), width = 0.7) +
+  geom_errorbar(aes(ymin = m - ci, ymax = m + ci),
+                position = position_dodge(0.8), width = 0.2, linewidth = 0.8, colour = "grey30") +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, .1))) +
+  labs(title    = "Mean Corrected Memorability by Condition and Voice",
+       subtitle = "Corrected = Hit rate − False alarm rate | Error bars: 95% CI",
+       x = "Word Memorability Condition", y = "Corrected Memorability") +
+  th
+
+sv(p1, "P1_Bar_Corrected_Memorability.png")
+```
+
+## Plot 2 — Grouped bar chart: IR hit rate and False alarm rate (side by side)
+
+```{r plot-bar-ir-fa}
+# ─────────────────────────────────────────────────────────────────────────────
+# Shows hit rate AND false alarm rate together so the reader can see how
+# much of the raw hit rate is "genuine" recognition vs. response bias.
+# Faceted: left = Active, right = Passive.
+# ─────────────────────────────────────────────────────────────────────────────
+rates_long <- ps %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    `Hit Rate`         = mean(ir_rate, na.rm = TRUE),
+    `False Alarm Rate` = mean(fa_rate, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(cols = c("Hit Rate", "False Alarm Rate"),
+               names_to  = "Rate_Type",
+               values_to = "Rate")
+
+p2 <- ggplot(rates_long, aes(x = cond_lbl, y = Rate, fill = Rate_Type)) +
+  geom_col(position = position_dodge(0.8), width = 0.7) +
+  facet_wrap(~ voice_label) +
+  scale_fill_manual(values = c("Hit Rate" = "#2A9D8F", "False Alarm Rate" = "#E76F51")) +
+  scale_y_continuous(limits = c(0, 1), expand = expansion(mult = c(0, .05))) +
+  labs(title    = "IR Hit Rate vs. False Alarm Rate by Condition and Voice",
+       subtitle = "Corrected memorability = difference between the two bars",
+       x = "Condition", y = "Rate") +
+  th
+
+sv(p2, "P2_Bar_HitRate_vs_FA.png")
+```
+
+
+
+## Plot 3 — Violin + boxplot: Corrected memorability distribution
+
+```{r plot-violin-corrected}
+# ─────────────────────────────────────────────────────────────────────────────
+# Violins show the full participant-level distribution (not just the mean).
+# Embedded boxplots show median and IQR.
+# Red diamond = mean (via stat_summary).
+#
+# KEY FIX: group = interaction(...) in the boxplot ensures two separate boxes
+# are drawn even though fill is already mapped — without it, ggplot sometimes
+# collapses the two boxes into one.
+# ─────────────────────────────────────────────────────────────────────────────
+p3 <- ggplot(ps, aes(x = cond_lbl, y = corrected_mem, fill = voice_label)) +
+  geom_violin(position = position_dodge(width = 0.7), width = 0.6,
+              trim = FALSE, alpha = 0.7, colour = "grey20") +
+  geom_boxplot(aes(group = interaction(cond_lbl, voice_label)),
+               position = position_dodge(width = 0.7),
+               width = 0.12, fill = "white", colour = "grey20",
+               outlier.size = 1, outlier.colour = "grey40", show.legend = FALSE) +
+  stat_summary(aes(group = interaction(cond_lbl, voice_label)), fun = mean, geom = "point",
+               shape = 23, size = 4, fill = "#E74C3C", colour = "white",
+               position = position_dodge(width = 0.7), show.legend = FALSE) +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_y_continuous() +
+  labs(title    = "Distribution of Corrected Memorability Scores",
+       subtitle = "Violin = full distribution | Box = median + IQR | Red diamond = mean",
+       x = "Word Memorability Condition", y = "Corrected Memorability") +
+  th
+
+sv(p3, "P3_Violin_Corrected_Memorability.png")
+```
+
+
+
+
+
+## Plot 4 — Interaction plot: Corrected memorability
+
+```{r plot-interaction}
+# ─────────────────────────────────────────────────────────────────────────────
+# Lines connect the condition means for each voice level.
+# NON-PARALLEL lines → possible interaction between word memorability and voice.
+# Parallel lines → additive effects (no interaction).
+#
+# Error bars = ±1 SE (tighter than 95% CI, good for interaction plots).
+# ─────────────────────────────────────────────────────────────────────────────
+p4_data <- ps %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    m  = mean(corrected_mem, na.rm = TRUE),
+    se = sd(corrected_mem, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+
+p4 <- ggplot(p4_data, aes(x = cond_lbl, y = m, colour = voice_label, group = voice_label)) +
+  geom_line(linewidth = 1.2) +
+  geom_errorbar(aes(ymin = m - se, ymax = m + se), width = 0.1, linewidth = 1) +
+  geom_point(aes(fill = voice_label), shape = 21, size = 5,
+             colour = "white", stroke = 1.8) +
+  scale_colour_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_fill_manual(  values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_y_continuous() +
+  labs(title    = "Interaction Plot: Corrected Memorability by Condition and Voice",
+       subtitle = "Markers = Mean | Error bars = ±1 SE | Non-parallel lines → interaction",
+       x = "Word Memorability Condition", y = "Mean Corrected Memorability") +
+  th
+
+sv(p4, "P4_Interaction_Corrected_Memorability.png")
+```
+
+
+
+
+
+## Plot 5 — Heatmap: Corrected memorability
+
+```{r plot-heatmap}
+# ─────────────────────────────────────────────────────────────────────────────
+# Heatmap provides an instant 2D overview.
+# Columns = Active / Passive, Rows = HH / HL / LH / LL.
+# Colour gradient: orange (low) → green (high).
+# Cell labels show mean ± SD and sample size.
+# ─────────────────────────────────────────────────────────────────────────────
+p5_data <- ps %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    m  = mean(corrected_mem, na.rm = TRUE),
+    s  = sd(corrected_mem,   na.rm = TRUE),
+    n  = n(),
+    .groups = "drop"
+  )
+
+p5 <- ggplot(p5_data, aes(x = voice_label, y = cond_lbl, fill = m)) +
+  geom_tile(colour = "white", linewidth = 3) +
+  geom_text(aes(label = sprintf("%.3f\nn=%d", m, n)),
+            colour = "white", fontface = "bold", size = 4.5) +
+  scale_fill_gradient2(
+    low = "#E76F51", mid = "#E9C46A", high = "#2A9D8F",
+    midpoint = 0.5, name = "Corrected\nMemorability"
+  ) +
+  scale_y_discrete(limits = rev(levels(p5_data$cond_lbl))) +
+  labs(title    = "Heatmap: Corrected Memorability by Condition × Voice",
+       subtitle = "Cell values: mean ± SD, n = participants",
+       x = "Voice", y = "Word Memorability Condition") +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title   = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(size = 10, colour = "grey30", hjust = 0.5),
+    axis.title   = element_text(face = "bold"),
+    panel.grid   = element_blank()
+  )
+
+sv(p5, "P5_Heatmap_Corrected_Memorability.png")
+```
+
+## Plot 6 — Histogram grid: Corrected memorability
+
+```{r plot-histograms}
+# ─────────────────────────────────────────────────────────────────────────────
+# 4×2 faceted histograms (condition × voice).
+# Overlay: dashed normal reference curve and solid mean line.
+# Skewness label on each panel (left-skew is typical when many participants
+# hit ceiling on high-memorability sentences).
+# ─────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# FIXED Histogram — participant counts (NOT density)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Clean data
+ps_clean <- ps %>%
+  filter(!is.na(corrected_mem),
+         corrected_mem >= 0,
+         corrected_mem <= 1)
+
+# Recompute stats
+hist_stats <- ps_clean %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    mn   = mean(corrected_mem, na.rm = TRUE),
+    skew = calc_skew(corrected_mem),
+    .groups = "drop"
+  )
+
+p6 <- ggplot(ps_clean, aes(x = corrected_mem, fill = voice_label)) +
+
+  # Histogram (COUNT, not density)
+  geom_histogram(
+    bins = 15,
+    colour = "white",
+    alpha = 0.8
+  ) +
+
+  # Mean line
+  geom_vline(
+    data = hist_stats,
+    aes(xintercept = mn, colour = voice_label),
+    linewidth = 1.2
+  ) +
+
+  # Skew label
+  geom_text(
+    data = hist_stats,
+    aes(x = 0.02, y = Inf, label = sprintf("skew = %.2f", skew)),
+    hjust = 0,
+    vjust = 1.5,
+    size = 3.2,
+    colour = "grey40"
+  ) +
+
+  facet_grid(voice_label ~ cond_lbl) +
+
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_colour_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+
+  scale_x_continuous(
+  limits = c(0, 1),
+  expand = expansion(mult = c(0.15, 0.07))
+) +
+
+  labs(
+    title = "Distribution of Corrected Memorability by Condition × Voice",
+    subtitle = "Each bar = number of participants | Line = mean",
+    x = "Corrected Memorability",
+    y = "Number of Participants"
+  ) +
+
+  th + theme(legend.position = "none")
+
+sv(p6, "Figure6_Hist_Corrected_Memorability.png")
+```
+
+
+
+
+
+## Plot 7 — Violin: WR accuracy
+
+```{r plot-wr}
+# ─────────────────────────────────────────────────────────────────────────────
+# Same structure as Plot 3 but for WR accuracy (word-level structural memory).
+# WR accuracy answers: "Did the participant notice the exact wording?"
+# ─────────────────────────────────────────────────────────────────────────────
+p7 <- ggplot(ps %>% filter(!is.na(wr_rate)),
+             aes(x = cond_lbl, y = wr_rate, fill = voice_label)) +
+  geom_violin(position = position_dodge(width = 0.7), width = 0.6,
+              trim = FALSE, alpha = 0.7, colour = "grey20") +
+  geom_boxplot(aes(group = interaction(cond_lbl, voice_label)),
+               position = position_dodge(width = 0.7),
+               width = 0.12, fill = "white", colour = "grey20",
+               outlier.size = 1, show.legend = FALSE) +
+  stat_summary(aes(group = voice_label), fun = mean, geom = "point",
+               shape = 23, size = 4, fill = "#E74C3C", colour = "white",
+               position = position_dodge(width = 0.7), show.legend = FALSE) +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title    = "Distribution of WR Accuracy by Condition and Voice",
+       subtitle = "Violin = full distribution | Box = median + IQR | Red diamond = mean",
+       x = "Word Memorability Condition", y = "WR Accuracy") +
+  th
+
+sv(p7, "P7_Violin_WR_Accuracy.png")
+```
+
+## Plot 8 — Sentence-level memorability distribution (item variability)
+
+```{r plot-sentence}
+# ─────────────────────────────────────────────────────────────────────────────
+# This plot answers: "Are individual sentences within a condition equally
+# memorable, or is there high variance?"
+#
+# We use a ridge-style dotplot (using ggplot2 geom_dotplot) showing every
+# sentence's memorability score, colour-coded by voice.
+#
+# High variance within a condition suggests the condition label does not
+# fully determine memorability — item-specific factors also matter.
+# ─────────────────────────────────────────────────────────────────────────────
+p8 <- ggplot(sent_plot, aes(x = ir_score, y = condition, colour = voice_label)) +
+  geom_jitter(
+    position = position_jitterdodge(jitter.height = 0.2, dodge.width = 0.5),
+    size = 2, alpha = 0.7
+  ) +
+  stat_summary(
+    fun = mean,
+    geom = "crossbar",
+    width = 0.5,
+    position = position_dodge(width = 0.5),
+    aes(group = voice_label),
+    linewidth = 0.8
+  ) +
+  scale_colour_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_x_continuous(limits = c(0, 1)) +
+  labs(
+    title    = "Sentence-Level IR Memorability Scores",
+    subtitle = "Each dot = one sentence | Crossbar = condition mean | Shows item variance",
+    x = "IR Memorability Score",
+    y = "Condition"
+  ) +
+  th
+
+sv(p8, "P8_Sentence_Level_IR_Scores.png")
+```
+```{r}
+# ─────────────────────────────────────────────────────────────────────────────
+# Histogram — WR Accuracy (participant-level distribution)
+# Same style as Plot 6 (clean + counts + no warnings)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Clean data
+ps_wr <- ps %>%
+  filter(
+    !is.na(wr_rate),
+    wr_rate >= 0,
+    wr_rate <= 1
+  )
+
+# Stats
+wr_stats <- ps_wr %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    mn   = mean(wr_rate),
+    skew = calc_skew(wr_rate),
+    .groups = "drop"
+  )
+
+p_wr <- ggplot(ps_wr, aes(x = wr_rate, fill = voice_label)) +
+
+  # Histogram (counts)
+  geom_histogram(
+    bins = 15,
+    colour = "white",
+    alpha = 0.8
+  ) +
+
+  # Mean line
+  geom_vline(
+    data = wr_stats,
+    aes(xintercept = mn, colour = voice_label),
+    linewidth = 1.2
+  ) +
+
+  # Skew label
+  geom_text(
+    data = wr_stats,
+    aes(x = 0.02, y = Inf, label = sprintf("skew = %.2f", skew)),
+    hjust = 0,
+    vjust = 1.5,
+    size = 3
+  ) +
+
+  # Facet layout (same as Plot 6)
+  facet_grid(voice_label ~ cond_lbl) +
+
+  # Axis fix (no overlap)
+  scale_x_continuous(
+    limits = c(0, 1),
+    expand = expansion(mult = c(0.15, 0.05))
+  ) +
+
+  # Colors
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  scale_colour_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+
+  # Labels
+  labs(
+    title = "Distribution of WR Accuracy by Condition × Voice",
+    subtitle = "Each bar = number of participants | Line = mean",
+    x = "WR Accuracy",
+    y = "Number of Participants"
+  ) +
+
+  th + theme(legend.position = "none")
+
+sv(p_wr, "P9_Hist_WR_Accuracy.png")
+```
+
+```{r}
+summary(ps$wr_rate)
+summary(ps$corrected_mem)
+
+max(ps$wr_rate, na.rm = TRUE)
+max(ps$corrected_mem, na.rm = TRUE)
+
+table(data$accuracy_WR)
+```
+```{r}
+rt_ir_clean <- ps %>%
+  filter(
+    !is.na(mean_rt_IR),
+  )
+
+rt_wr_clean <- ps %>%
+
+```
+
+
+
+```{r}
+p_rt_bar <- rt_ir_clean %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    m  = mean(mean_rt_IR),
+    se = sd(mean_rt_IR) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  ggplot(aes(x = cond_lbl, y = m, fill = voice_label)) +
+  geom_col(position = position_dodge(0.8), width = 0.7) +
+  geom_errorbar(
+    aes(ymin = m - se, ymax = m + se),
+    position = position_dodge(0.8),
+    width = 0.2
+  ) +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  labs(
+    title = "Mean IR Reaction Time by Condition and Voice",
+    subtitle = "Error bars = ±1 SE",
+    x = "Condition",
+    y = "Reaction Time (ms)"
+  ) +
+  th
+
+sv(p_rt_bar, "P10_RT1_Bar_IR.png")
+```
+```{r}
+p_rt_violin <- ggplot(rt_ir_clean,
+                      aes(x = cond_lbl, y = mean_rt_IR, fill = voice_label)) +
+  geom_violin(
+    position = position_dodge(0.7),
+    alpha = 0.7
+  ) +
+  geom_boxplot(
+    aes(group = interaction(cond_lbl, voice_label)),
+    position = position_dodge(0.7),
+    width = 0.1,
+    fill = "white"
+  ) +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  labs(
+    title = "Distribution of IR Reaction Times",
+    subtitle = "Violin = distribution | Box = median + IQR",
+    x = "Condition",
+    y = "Reaction Time (ms)"
+  ) +
+  th
+
+sv(p_rt_violin, "P11_RT2_Violin_IR.png")
+```
+```{r}
+p_rt_wr <- rt_wr_clean %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    m  = mean(mean_rt_WR),
+    se = sd(mean_rt_WR) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  ggplot(aes(x = cond_lbl, y = m, fill = voice_label)) +
+  geom_col(position = position_dodge(0.8)) +
+  geom_errorbar(
+    aes(ymin = m - se, ymax = m + se),
+    position = position_dodge(0.8),
+    width = 0.2
+  ) +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE, "Passive" = COL_PASSIVE)) +
+  labs(
+    title = "Mean WR Reaction Time by Condition and Voice",
+    x = "Condition",
+    y = "Reaction Time (ms)"
+  ) +
+  th
+
+sv(p_rt_wr, "P12_RT3_Bar_WR.png")
+```
+
+```{r}
+p_rt_ir_interaction <- ps %>%
+  filter(!is.na(mean_rt_IR)) %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    m  = mean(mean_rt_IR),
+    se = sd(mean_rt_IR) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  ggplot(aes(x = cond_lbl, y = m,
+             colour = voice_label,
+             group = voice_label)) +
+  
+  geom_line(linewidth = 1.2) +
+  
+  geom_point(aes(fill = voice_label),
+             shape = 21, size = 5,
+             colour = "white", stroke = 1.5) +
+  
+  geom_errorbar(
+    aes(ymin = m - se, ymax = m + se),
+    width = 0.1, linewidth = 1
+  ) +
+  
+  scale_colour_manual(values = c("Active" = COL_ACTIVE,
+                                 "Passive" = COL_PASSIVE)) +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE,
+                               "Passive" = COL_PASSIVE)) +
+  
+  labs(
+    title = "Interaction Plot: IR Reaction Time",
+    subtitle = "Mean RT across condition × voice",
+    x = "Condition",
+    y = "Reaction Time (ms)"
+  ) +
+  
+  th
+
+sv(p_rt_ir_interaction, "P13_RT4_Interaction_IR.png")
+```
+
+```{r}
+p_rt_wr_interaction <- ps %>%
+  filter(!is.na(mean_rt_WR)) %>%
+  group_by(cond_lbl, voice_label) %>%
+  summarise(
+    m  = mean(mean_rt_WR),
+    se = sd(mean_rt_WR) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  ggplot(aes(x = cond_lbl, y = m,
+             colour = voice_label,
+             group = voice_label)) +
+  
+  geom_line(linewidth = 1.2) +
+  
+  geom_point(aes(fill = voice_label),
+             shape = 21, size = 5,
+             colour = "white", stroke = 1.5) +
+  
+  geom_errorbar(
+    aes(ymin = m - se, ymax = m + se),
+    width = 0.1, linewidth = 1
+  ) +
+  
+  scale_colour_manual(values = c("Active" = COL_ACTIVE,
+                                 "Passive" = COL_PASSIVE)) +
+  scale_fill_manual(values = c("Active" = COL_ACTIVE,
+                               "Passive" = COL_PASSIVE)) +
+  
+  labs(
+    title = "Interaction Plot: WR Reaction Time",
+    subtitle = "Mean RT across condition × voice",
+    x = "Condition",
+    y = "Reaction Time (ms)"
+  ) +
+  
+  th
+
+sv(p_rt_wr_interaction, "P14_RT5_Interaction_WR.png")
+```
+
+
+
+
+---
+# Step 14 — Package setup & data preparation
+
+```{r hyp-setup, message=FALSE, warning=FALSE}
+# ── Install and load required packages ───────────────────────────────────────
+hyp_pkgs <- c("dunn.test", "rstatix")
+for (p in hyp_pkgs) {
+  if (!requireNamespace(p, quietly = TRUE))
+    install.packages(p, repos = "https://cran.rstudio.com/")
+}
+suppressPackageStartupMessages({
+  library(dunn.test)
+  library(rstatix)
+})
+
+# ── Condition-level aggregates (one row per participant × condition) ──────────
+# Collapse Active/Passive within each condition for primary tests.
+# All three DVs computed in one pass — no redundant re-aggregation.
+COND_LEVELS <- c("HH", "HL", "LH", "LL")
+
+condition_scores <- participant_scores %>%
+  filter(condition %in% COND_LEVELS) %>%
+  group_by(participant_id, condition) %>%
+  summarise(
+    corrected_mem = mean(corrected_mem, na.rm = TRUE),
+    ir_rate       = mean(ir_rate,       na.rm = TRUE),
+    wr_rate       = mean(wr_rate,       na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  # FIX: consistent factor ordering for tests and plots
+  mutate(condition = factor(condition, levels = COND_LEVELS))
+
+# FIX Issue 1: derive condition_wr directly from condition_scores — no recomputation
+# Filter NA wr_rate rows (participants who had no WR trials in a condition)
+condition_wr <- condition_scores %>%
+  filter(!is.na(wr_rate)) %>%
+  select(participant_id, condition, wr_rate)
+
+# RT aggregates (kept separate — RT columns not in condition_scores)
+condition_rt_ir <- participant_scores %>%
+  filter(!is.na(mean_rt_IR), condition %in% COND_LEVELS) %>%
+  group_by(participant_id, condition) %>%
+  summarise(rt_IR = mean(mean_rt_IR, na.rm = TRUE), .groups = "drop") %>%
+  mutate(condition = factor(condition, levels = COND_LEVELS))
+
+condition_rt_wr <- participant_scores %>%
+  filter(!is.na(mean_rt_WR), condition %in% COND_LEVELS) %>%
+  group_by(participant_id, condition) %>%
+  summarise(rt_WR = mean(mean_rt_WR, na.rm = TRUE), .groups = "drop") %>%
+  mutate(condition = factor(condition, levels = COND_LEVELS))
+
+cat("Condition IR rows   :", nrow(condition_scores),  "\n")
+cat("Condition WR rows   :", nrow(condition_wr),      "\n")
+cat("Condition RT_IR rows:", nrow(condition_rt_ir),   "\n")
+cat("Condition RT_WR rows:", nrow(condition_rt_wr),   "\n\n")
+
+# Balance check — should be equal N per condition
+cat("Participants per condition (IR):\n")
+print(table(condition_scores$condition))
+cat("\nParticipants per condition (WR):\n")
+print(table(condition_wr$condition))
+
+# ── FIX Issue 2: make_wide_contrasts — require all 4 conditions present ───────
+# After pivot_wider, any participant missing a condition gets NA in that column.
+# rowMeans(..., na.rm=TRUE) would silently use partial data → biased contrasts.
+# Solution: filter to only participants who have all 4 conditions.
+# Use arithmetic means (not rowMeans) since NAs are guaranteed absent after filter.
+make_wide_contrasts <- function(df, val_col) {
+  wide <- df %>%
+    pivot_wider(
+      id_cols     = participant_id,
+      names_from  = condition,
+      values_from = all_of(val_col)
+    )
+
+  # Ensure all 4 condition columns exist (in case a level has no data at all)
+  for (cond in COND_LEVELS) {
+    if (!cond %in% names(wide)) wide[[cond]] <- NA_real_
+  }
+
+  wide %>%
+    # Keep only participants with complete data across all 4 conditions
+    filter(!is.na(HH) & !is.na(HL) & !is.na(LH) & !is.na(LL)) %>%
+    mutate(
+      # Arithmetic means — safe because NAs filtered above
+      high_subj = (HH + HL) / 2,   # H subject = HH + HL average
+      low_subj  = (LH + LL) / 2,   # L subject = LH + LL average
+      high_obj  = (HH + LH) / 2,   # H object  = HH + LH average
+      low_obj   = (HL + LL) / 2    # L object  = HL + LL average
+    )
+}
+
+# ── run_contrast: paired Wilcoxon for theoretically directed hypotheses ───────
+# alternative = "greater" is kept for PRIMARY hypotheses (H2, H3, H9, H10)
+# because the direction is theoretically motivated (high memorability > low).
+# For RT and exploratory hypotheses we use "two.sided" — see Steps 21-22.
+# Effect size: r = Z / sqrt(N), where Z is approximated from p-value.
+# This is the standard approximation (Field, 2009) — noted as approximate.
+run_contrast <- function(wide, high_col, low_col,
+                         label = NULL,
+                         alternative = "greater") {
+  d <- wide %>%
+    filter(!is.na(.data[[high_col]]) & !is.na(.data[[low_col]]))
+  w <- wilcox.test(
+    d[[high_col]], d[[low_col]],
+    paired      = TRUE,
+    alternative = alternative,   # passed through: "greater" for primary, "two.sided" for RT
+    exact       = FALSE
+  )
+  # Effect size r = Z / sqrt(N)
+  # For one-tailed tests, p.value is already one-tailed.
+  # Convert to two-tailed p first, then back-calculate Z, so r is always positive
+  # regardless of the direction of the test.
+  p_two_sided <- if (alternative == "two.sided") w$p.value else min(w$p.value * 2, 1)
+  z <- qnorm(p_two_sided / 2)   # negative — take abs below
+  r <- abs(z) / sqrt(nrow(d))
+  list(
+    w         = w,
+    r         = r,
+    n         = nrow(d),
+    mean_high = mean(d[[high_col]], na.rm = TRUE),
+    mean_low  = mean(d[[low_col]],  na.rm = TRUE)
+  )
+}
+
+# ── kw_eta2: η²_H for Kruskal-Wallis ─────────────────────────────────────────
+# Formula: η²_H = (H − k + 1) / (N − k)
+# N = nrow() of the dataframe passed to kruskal.test (total observations, not participants)
+# k = number of groups = kw$parameter + 1  (df = k-1)
+kw_eta2 <- function(kw_obj, n_obs) {
+  k <- kw_obj$parameter + 1
+  round((kw_obj$statistic - k + 1) / (n_obs - k), 4)
+}
+```
+
+
+# Poster Plots — Final clean versions
+
+```{r poster-plots}
+
+
+
+
+
+
+
+COND_COLS <- c("HH" = "#2E86AB", "HL" = "#A8DADC", "LH" = "#E9C46A", "LL" = "#E76F51")
+
+# ── Plot 1: Bar — Corrected IR by condition (H1) ──────────────────────────────
+# ── Plot 1: Bar — Corrected IR by condition (H1) ──────────────────────────────
+ir_bar <- condition_scores %>%
+  group_by(condition) %>%
+  summarise(m  = mean(corrected_mem, na.rm = TRUE),
+            se = sd(corrected_mem,   na.rm = TRUE) / sqrt(n()),
+            .groups = "drop") %>%
+  mutate(condition = factor(condition, levels = c("HH","HL","LH","LL")))
+
+p_poster_bar <- ggplot(ir_bar, aes(x = condition, y = m, fill = condition)) +
+  geom_col(width = 0.6, colour = "grey20", alpha = 0.9) +
+  geom_errorbar(aes(ymin = m - se, ymax = m + se),
+                width = 0.2, linewidth = 0.8, colour = "grey20") +
+  scale_fill_manual(values = COND_COLS) +
+  scale_y_continuous(limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.05))) +
+  labs(title    = "Corrected IR Memorability by Condition",
+       subtitle = "The 'I' shaped error bars indicate the Standard Error (SE)\nPr = Hit Rate \u2212 False Alarm Rate",
+       x = "Word Memorability Condition", 
+       y = "Mean Corrected Memorability (Pr)") +
+  th + theme(legend.position = "none")
+
+sv(p_poster_bar, "P_Poster_Bar_IR.png")
+
+
+# ── Plot 2a: Boxplot — RT_IR by voice, clean, no outlier dots (H2) ───────────
+rt_box_data <- ps %>%
+  filter(!is.na(mean_rt_IR), !is.na(voice_label)) %>%
+  mutate(voice_label = factor(voice_label, levels = c("Active","Passive")))
+
+p_poster_rt_box <- ggplot(rt_box_data,
+                           aes(x = voice_label, y = mean_rt_IR, fill = voice_label)) +
+  geom_boxplot(width = 0.45, outlier.shape = NA,
+               alpha = 0.85, colour = "grey20", linewidth = 0.8) +
+  scale_fill_manual(values = c("Active" = "#2E86AB", "Passive" = "#E76F51")) +
+  labs(title    = "Reaction Time (IR) by Voice",
+       subtitle = "Active voice faster than Passive | BH-corrected p < 0.001",
+       x = "Voice", y = "Mean RT (ms)") +
+  th + theme(legend.position = "none")
+
+sv(p_poster_rt_box, "P_Poster_RT_Box.png")
+
+# ── Plot 2b: Violin + Boxplot inside — RT_IR by voice (H2) ───────────────────
+p_poster_rt_violin <- ggplot(rt_box_data,
+                              aes(x = voice_label, y = mean_rt_IR, fill = voice_label)) +
+  geom_violin(trim = TRUE, alpha = 0.7, colour = "grey20", width = 0.8) +
+  geom_boxplot(width = 0.15, outlier.shape = NA,
+               fill = "white", colour = "grey20", linewidth = 0.8) +
+  scale_fill_manual(values = c("Active" = "#2E86AB", "Passive" = "#E76F51")) +
+  labs(title    = "Reaction Time (IR) by Voice",
+       subtitle = "Active voice faster than Passive | BH-corrected p < 0.001",
+       x = "Voice", y = "Mean RT (ms)") +
+  th + theme(legend.position = "none")
+
+sv(p_poster_rt_violin, "P_Poster_RT_Violin.png")
+
+# ── Plot 3: Effect size bar — Subject vs Object noun (H3) ─────────────────────
+effect_df <- data.frame(
+  Noun  = factor(c("Subject Noun", "Object Noun"),
+                 levels = c("Subject Noun", "Object Noun")),
+  r     = c(0.3748, 0.2053),
+  p_lbl = c("p < 0.001", "p = 0.015")
+)
+
+p_poster_effect <- ggplot(effect_df, aes(x = Noun, y = r, fill = Noun)) +
+  geom_col(width = 0.45, colour = "grey20", alpha = 0.9) +
+  geom_text(aes(label = sprintf("r = %.2f\n%s", r, p_lbl)),
+            vjust  = -0.35, size = 4, fontface = "bold", colour = "grey20") +
+  scale_fill_manual(values = c("Subject Noun" = "#2E86AB",
+                               "Object Noun"  = "#E9C46A")) +
+  scale_y_continuous(limits = c(0, 0.52),
+                     expand = expansion(mult = c(0, 0.05))) +
+  labs(title    = "Effect Size: Subject vs Object Noun on IR",
+       subtitle = "Subject noun has a stronger effect on recognition memory",
+       x = NULL, y = "Effect Size (r)") +
+  th + theme(legend.position = "none")
+
+sv(p_poster_effect, "P_Poster_Effect_Bar.png")
+
+# ── Plot 4: Violin + Boxplot inside — Miss rate by condition (H4) ─────────────
+p_poster_miss_violin <- ggplot(miss_by_cond,
+                                aes(x = factor(condition, levels = c("HH","HL","LH","LL")),
+                                    y = miss_rate, fill = condition)) +
+  # trim = TRUE ensures the violin shape doesn't stretch past the real data max/min
+  geom_violin(trim = TRUE, alpha = 0.7, colour = "grey20", width = 0.8) +
+  geom_boxplot(width = 0.15, outlier.shape = NA,
+               fill = "white", colour = "grey20", linewidth = 0.8) +
+  scale_fill_manual(values = COND_COLS) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(title    = "Miss Rate by Condition",
+       subtitle = "Condition LL shows significantly highest miss rate | Friedman p < 0.001",
+       x = "Word Memorability Condition", y = "Miss Rate") +
+  th + theme(legend.position = "none")
+
+sv(p_poster_miss_violin, "P_Poster_Miss_Violin.png")
+
+
+# ── Table 4: Miss rate by condition (H4) ──────────────────────────────────────
+# Generates a clean HTML table in your Viewer pane, ready to screenshot.
+library(knitr)
+library(kableExtra)
+miss_plot_data <- data.frame(
+  condition = factor(c("HH","HL","LH","LL"),
+                     levels = c("HH","HL","LH","LL")),
+  mean_miss = c(0.151, 0.150, 0.161, 0.209),
+  sd_miss   = c(0.167, 0.168, 0.172, 0.189)
+)
+bar_fills <- c("HH" = "#A8DADC", "HL" = "#A8DADC",
+               "LH" = "#A8DADC", "LL" = "#E76F51")
+miss_table_data <- miss_by_cond %>%
+  group_by(condition) %>%
+  summarise(
+    Mean_Miss_Rate = scales::percent(mean(miss_rate, na.rm = TRUE), accuracy = 0.1),
+    Std_Deviation  = scales::percent(sd(miss_rate,   na.rm = TRUE), accuracy = 0.1),
+    .groups = "drop"
+  ) %>%
+  mutate(condition = factor(condition, levels = c("HH", "HL", "LH", "LL"))) %>%
+  arrange(condition)
+
+miss_table_data %>%
+  kable(col.names = c("Condition", "Mean Miss Rate", "Standard Deviation"),
+        align = c("l", "c", "c")) %>%
+  kable_classic(full_width = FALSE, html_font = "Arial", font_size = 20) %>%
+  # Highlights the LL row dynamically
+  row_spec(0, bold = TRUE, color = "black", background = "#E5E5E5") %>%
+  row_spec(4, bold = TRUE, color = "white", background = "#E76F51") 
+p_miss_dot <- ggplot(miss_plot_data,
+    aes(x = condition, y = mean_miss, colour = condition)) +
+  geom_hline(yintercept = mean(miss_plot_data$mean_miss),
+             linetype = "dashed", colour = "grey70", linewidth = 0.8) +
+  annotate("text", x = 0.55, 
+           y = mean(miss_plot_data$mean_miss) + 0.005,
+           label = "Grand mean", size = 3,
+           colour = "grey50", hjust = 0) +
+  geom_errorbar(
+    aes(ymin = mean_miss - sd_miss,
+        ymax = mean_miss + sd_miss),
+    width = 0.15, linewidth = 1.0
+  ) +
+  geom_point(size = 7) +
+  geom_text(
+    aes(label = scales::percent(mean_miss, accuracy = 0.1)),
+    colour = "white", size = 2.8, fontface = "bold"
+  ) +
+  scale_colour_manual(values = bar_fills) +
+  scale_y_continuous(
+    labels = scales::percent_format(),
+    limits = c(0, 0.42),
+    expand = expansion(mult = c(0.05, 0.05))
+  ) +
+  scale_x_discrete(
+    labels = c("HH" = "HH\n(High–High)",
+               "HL" = "HVL\n(High–Low)",
+               "LH" = "LVH\n(Low–High)",
+               "LL" = "LVL\n(Low–Low)")
+  ) +
+  labs(
+    title    = "Miss Rate by Condition",
+    subtitle = "Dot = mean | Error bars = ±1 SD | Dashed line = grand mean\nLL significantly higher than all others (Friedman + Holm, p < 0.001)",
+    x = "Condition", y = "Mean Miss Rate"
+  ) +
+  th + theme(legend.position = "none")
+
+sv(p_miss_dot, "P_Miss_Dot_SD.png")
+
+
+# ── Poster Summary Tables ─────────────────────────────────────────────────────
+library(knitr)
+library(kableExtra)
+library(dplyr)
+
+# ── TABLE 1: IR Memorability + Miss Rate by Condition (H1 & H4 Data) ──────────
+ir_mem_summary <- condition_scores %>%
+  group_by(condition) %>%
+  summarise(
+    Mean_IR_Pr = scales::percent(mean(corrected_mem, na.rm=TRUE), accuracy=0.1),
+    SD_IR_Pr   = scales::percent(sd(corrected_mem, na.rm=TRUE), accuracy=0.1),
+    .groups = "drop"
+  )
+
+miss_summary <- miss_by_cond %>%
+  group_by(condition) %>%
+  summarise(
+    Mean_Miss  = scales::percent(mean(miss_rate, na.rm=TRUE), accuracy=0.1),
+    SD_Miss    = scales::percent(sd(miss_rate, na.rm=TRUE), accuracy=0.1),
+    .groups = "drop"
+  )
+
+table1_data <- ir_mem_summary %>%
+  left_join(miss_summary, by = "condition") %>%
+  mutate(condition = factor(condition, levels = c("HH", "HL", "LH", "LL"))) %>%
+  arrange(condition)
+
+table1_data %>%
+  kable(col.names = c("Condition", "Mean IR Score (Pr)", "SD (IR Score)", 
+                      "Mean Miss Rate", "SD (Miss Rate)"),
+        align = "c",
+        caption = "<b>Table 1: Memory & Miss Rates by Condition</b>") %>%
+  kable_classic(full_width = FALSE, html_font = "Arial", font_size = 18) %>%
+  row_spec(0, bold = TRUE, color = "black", background = "#E5E5E5") %>%
+  row_spec(4, bold = TRUE, color = "white", background = "#E76F51") # Highlights LL
+
+
+# ── TABLE 2: Reaction Time by Voice (H2 Data) ─────────────────────────────────
+rt_voice_summary <- ps %>%
+  filter(!is.na(mean_rt_IR), !is.na(voice_label)) %>%
+  group_by(voice_label) %>%
+  summarise(
+    Mean_RT = round(mean(mean_rt_IR, na.rm=TRUE), 0),
+    SD_RT   = round(sd(mean_rt_IR, na.rm=TRUE), 0),
+    Median_RT= round(median(mean_rt_IR, na.rm=TRUE), 0),
+    .groups = "drop"
+  ) %>%
+  mutate(voice_label = factor(voice_label, levels = c("Active", "Passive")),
+         Mean_RT   = paste0(scales::comma(Mean_RT), " ms"),
+         SD_RT     = paste0(scales::comma(SD_RT), " ms"),
+         Median_RT = paste0(scales::comma(Median_RT), " ms")) %>%
+  arrange(voice_label) 
+
+rt_voice_summary %>%
+  kable(col.names = c("Voice", "Mean RT (IR)", "Std. Deviation", "Median RT"), 
+        align="c",
+        caption = "<b>Table 2: Sentence Reaction Times by Voice</b>") %>%
+  kable_classic(full_width = FALSE, html_font = "Arial", font_size = 18) %>%
+  row_spec(0, bold = TRUE, color = "black", background = "#E5E5E5") %>%
+  row_spec(1, bold = TRUE, color = "white", background = "#2E86AB") # Highlights Active row
+
+
+# ── Table 4: Miss rate by condition (H4) ──────────────────────────────────────
+# Generates a clean HTML table in your Viewer pane, ready to screenshot.
+library(knitr)
+library(kableExtra)
+
+miss_table_data <- miss_by_cond %>%
+  group_by(condition) %>%
+  summarise(
+    Mean_Miss_Rate = round(mean(miss_rate, na.rm = TRUE), 3),
+    .groups = "drop"
+  ) %>%
+  mutate(condition = factor(condition, levels = c("HH", "HL", "LH", "LL"))) %>%
+  arrange(condition)
+
+miss_table_data %>%
+  kable(col.names = c("Condition", "Mean Miss Rate"),
+        align = c("l", "c")) %>%
+  kable_classic(full_width = FALSE, html_font = "Arial", font_size = 20) %>%
+  # Highlights the header and the LL row dynamically
+  row_spec(0, bold = TRUE, color = "black", background = "#E5E5E5") %>%
+  row_spec(4, bold = TRUE, color = "white", background = "#E76F51") 
+
+
+
+```
+
+
+
+
+
+# Step 15 — Normality checks (Shapiro-Wilk)
+
+```{r normality}
+# ── Run Shapiro-Wilk per condition for each DV ───────────────────────────────
+# If p < 0.05 → reject normality → non-parametric tests used
+safe_shapiro <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) < 3 || length(unique(x)) == 1)
+    return(list(statistic = NA_real_, p.value = NA_real_))
+  tryCatch(shapiro.test(x),
+           error = function(e) list(statistic = NA_real_, p.value = NA_real_))
+}
+
+run_shapiro <- function(df, var, dv_label) {
+  df %>%
+    group_by(condition) %>%
+    summarise(
+      N = sum(!is.na(.data[[var]])),
+      test = list(safe_shapiro(.data[[var]])),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      DV      = dv_label,
+      W       = round(sapply(test, function(x) x$statistic), 3),
+      p_value = round(sapply(test, function(x) x$p.value), 4),
+      normal  = ifelse(is.na(p_value), NA, p_value > 0.05)
+    ) %>%
+    select(condition, DV, N, W, p_value, normal)
+}
+
+sw_all <- bind_rows(
+  run_shapiro(condition_scores, "corrected_mem", "IR (Pr)"),
+  run_shapiro(condition_wr,     "wr_rate",       "WR accuracy"),
+  run_shapiro(condition_rt_ir,  "rt_IR",         "RT_IR"),
+  run_shapiro(condition_rt_wr,  "rt_WR",         "RT_WR")
+)
+
+sw_all %>%
+  kable(caption = "Shapiro-Wilk normality test — all four DVs") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ── Decision note ─────────────────────────────────────────────────────────────
+# RT_IR passes normality in all 4 conditions (p > 0.05).
+# All other DVs violate normality (p < 0.05).
+# Decision: use non-parametric tests throughout for consistency.
+cat("\nNormality summary:\n")
+cat(sprintf("  IR (Pr)     — all conditions non-normal (p < 0.001)\n"))
+cat(sprintf("  WR accuracy — all conditions non-normal (p < 0.01)\n"))
+cat(sprintf("  RT_IR       — all conditions NORMAL (p > 0.05)\n"))
+cat(sprintf("  RT_WR       — all conditions non-normal (p < 0.001)\n"))
+cat("\nDecision: Friedman + Wilcoxon signed-rank used throughout (non-parametric).\n")
+cat("Note: RT_IR — LH condition fails Shapiro-Wilk (p = 0.040 < 0.05),\n")
+cat("      so normality cannot be assumed for RT_IR. Non-parametric justified.\n")
+
+write.csv(sw_all, file.path(output_dir, "normality_all_DVs.csv"), row.names = FALSE)
+```
+
+# Step 16 — Primary: Condition effects on IR (H1, H2, H3, H4)
+
+**Hypotheses tested in this block:**
+
+- **H1** Condition (HH, HL, LH, LL) significantly affects corrected IR memorability (Pr)
+- **H2** High-Subject sentences [mean(HH,HL)] have higher Pr than Low-Subject [mean(LH,LL)]
+- **H3** High-Object sentences [mean(HH,LH)] have higher Pr than Low-Object [mean(HL,LL)]
+- **H4** Ordering on IR: HH > HL ≈ LH > LL (all pairwise post-hoc)
+
+**Test choice rationale:** Each participant contributes one score to every condition
+(HH, HL, LH, LL) — this is a **within-subjects** repeated measures design.
+Friedman test is the non-parametric equivalent of one-way repeated measures ANOVA
+and is therefore correct here. Kruskal-Wallis assumes independent groups and would
+be inappropriate. Post-hoc uses all 6 pairwise paired Wilcoxon tests with Bonferroni
+correction (designed for dependent groups, unlike Dunn's test).
+
+```{r h1-h4-ir}
+# ─────────────────────────────────────────────────────────────────────────────
+# H1 — Friedman test: does condition affect corrected IR?
+#
+# Requires WIDE format: rows = participants, columns = conditions.
+# friedman.test() takes a matrix where rows = blocks (participants)
+# and columns = treatments (conditions).
+#
+# Effect size: Kendall's W = χ²_F / (N × (k − 1))
+#   where N = number of participants, k = number of conditions
+#   W ranges [0, 1]: 0 = no agreement, 1 = perfect agreement in rankings
+# ─────────────────────────────────────────────────────────────────────────────
+wide_ir_fr <- condition_scores %>%
+  pivot_wider(id_cols = participant_id,
+              names_from  = condition,
+              values_from = corrected_mem) %>%
+  select(participant_id, HH, HL, LH, LL) %>%
+  filter(complete.cases(.))
+
+ir_matrix <- as.matrix(wide_ir_fr[, c("HH","HL","LH","LL")])
+
+friedman_ir <- friedman.test(ir_matrix)
+N_fr_ir     <- nrow(ir_matrix)
+k_fr        <- 4L
+W_ir        <- friedman_ir$statistic / (N_fr_ir * (k_fr - 1))  # Kendall's W
+
+cat("=== H1: Friedman Test — Corrected IR by Condition ===\n")
+cat(sprintf("  χ²_F(%d, N=%d) = %.3f,  p = %.4f,  Kendall's W = %.4f\n",
+            friedman_ir$parameter, N_fr_ir,
+            friedman_ir$statistic, friedman_ir$p.value, W_ir))
+cat(sprintf("  Kendall's W interpretation: %s\n",
+            ifelse(W_ir >= 0.7, "Strong agreement",
+            ifelse(W_ir >= 0.5, "Moderate agreement", "Weak agreement"))))
+cat(sprintf("  Decision: %s\n\n",
+            if (friedman_ir$p.value < 0.05)
+              "REJECT H0 — condition significantly affects IR"
+            else "FAIL TO REJECT H0"))
+
+# ── Descriptive table ─────────────────────────────────────────────────────────
+condition_scores %>%
+  group_by(condition) %>%
+  summarise(N      = n(),
+            Mean   = round(mean(corrected_mem,   na.rm = TRUE), 4),
+            Median = round(median(corrected_mem, na.rm = TRUE), 4),
+            SD     = round(sd(corrected_mem,     na.rm = TRUE), 4),
+            .groups = "drop") %>%
+  arrange(desc(Median)) %>%
+  kable(caption = "Corrected IR memorability by condition (H1 / H4)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H4 — Pairwise paired Wilcoxon + Bonferroni post-hoc
+#
+# Dunn's test is designed for independent groups (Kruskal-Wallis post-hoc).
+# Since data is repeated measures, we use paired Wilcoxon for each pair
+# and apply Bonferroni correction across all 6 comparisons.
+# ─────────────────────────────────────────────────────────────────────────────
+# Holm chosen over Bonferroni: both control FWER at alpha=0.05, but Holm is
+# uniformly more powerful (relaxing threshold sequentially after the smallest p
+# is tested). There is no scenario where Bonferroni outperforms Holm.
+cat("=== H4: Pairwise paired Wilcoxon post-hoc — IR (Holm) ===\n\n")
+
+ir_pairs <- list(
+  c("HH","HL"), c("HH","LH"), c("HH","LL"),
+  c("HL","LH"), c("HL","LL"), c("LH","LL")
+)
+
+ph_ir <- lapply(ir_pairs, function(p) {
+  x     <- wide_ir_fr[[p[1]]]; y <- wide_ir_fr[[p[2]]]
+  valid <- !is.na(x) & !is.na(y)
+  w     <- wilcox.test(x[valid], y[valid], paired = TRUE, exact = FALSE)
+  data.frame(
+    Comparison = paste(p[1], "-", p[2]),
+    V          = round(w$statistic, 1),
+    p_raw      = round(w$p.value,   4),
+    n          = sum(valid)
+  )
+}) %>% bind_rows()
+
+ph_ir$p_holm      <- round(p.adjust(ph_ir$p_raw, method = "holm"), 4)
+ph_ir$Significant <- ph_ir$p_holm < 0.05
+
+ph_ir %>%
+  kable(caption = "H4: Pairwise paired Wilcoxon — IR (Holm corrected)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H2 — Wilcoxon paired: High-Subject vs Low-Subject on IR
+# High-Subject = mean(HH, HL),  Low-Subject = mean(LH, LL)
+# ─────────────────────────────────────────────────────────────────────────────
+wide_ir <- make_wide_contrasts(condition_scores, "corrected_mem")
+c_h2    <- run_contrast(wide_ir, "high_subj", "low_subj",
+                        "H2: High-Subj > Low-Subj (IR)")
+
+cat("\n=== H2: Subject noun memorability effect on IR ===\n")
+cat(sprintf("  High-Subject mean = %.4f | Low-Subject mean = %.4f\n",
+            c_h2$mean_high, c_h2$mean_low))
+cat(sprintf("  Wilcoxon V = %.1f,  p = %.4f,  r = %.3f  (N = %d)\n",
+            c_h2$w$statistic, c_h2$w$p.value, c_h2$r, c_h2$n))
+cat(sprintf("  Decision: %s\n\n",
+            if (c_h2$w$p.value < 0.05) "REJECT H0 — High-Subject > Low-Subject"
+            else "FAIL TO REJECT H0"))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H3 — Wilcoxon paired: High-Object vs Low-Object on IR
+# High-Object = mean(HH, LH),  Low-Object = mean(HL, LL)
+# ─────────────────────────────────────────────────────────────────────────────
+c_h3 <- run_contrast(wide_ir, "high_obj", "low_obj",
+                     "H3: High-Obj > Low-Obj (IR)")
+
+cat("=== H3: Object noun memorability effect on IR ===\n")
+cat(sprintf("  High-Object mean = %.4f | Low-Object mean = %.4f\n",
+            c_h3$mean_high, c_h3$mean_low))
+cat(sprintf("  Wilcoxon V = %.1f,  p = %.4f,  r = %.3f  (N = %d)\n",
+            c_h3$w$statistic, c_h3$w$p.value, c_h3$r, c_h3$n))
+cat(sprintf("  Decision: %s\n\n",
+            if (c_h3$w$p.value < 0.05) "REJECT H0 — High-Object > Low-Object"
+            else "FAIL TO REJECT H0"))
+
+# ── Save ──────────────────────────────────────────────────────────────────────
+write.csv(data.frame(
+  H         = c("H1","H2","H3"),
+  Test      = c("Friedman","Wilcoxon paired","Wilcoxon paired"),
+  Statistic = c(sprintf("χ²_F=%.3f", friedman_ir$statistic),
+                sprintf("V=%.1f",    c_h2$w$statistic),
+                sprintf("V=%.1f",    c_h3$w$statistic)),
+  df_or_N   = c(friedman_ir$parameter, c_h2$n, c_h3$n),
+  p_value   = round(c(friedman_ir$p.value, c_h2$w$p.value, c_h3$w$p.value), 8),
+  effect    = round(c(W_ir, c_h2$r, c_h3$r), 4),
+  effect_label = c("Kendall's W", "r", "r"),
+  sig       = c(friedman_ir$p.value < .05, c_h2$w$p.value < .05, c_h3$w$p.value < .05)
+), file.path(output_dir, "H1_H2_H3_IR.csv"), row.names = FALSE)
+write.csv(ph_ir, file.path(output_dir, "H4_Dunn_IR.csv"), row.names = FALSE)
+```
+
+# Step 17 — Primary: Condition effects on WR (H8, H9, H10, H11)
+
+**Hypotheses tested in this block:**
+
+- **H8** Condition significantly affects WR accuracy
+- **H9** High-Subject sentences have higher WR accuracy than Low-Subject
+- **H10** High-Object sentences have higher WR accuracy than Low-Object
+- **H11** Ordering on WR: HH > HL ≈ LH > LL (all pairwise post-hoc)
+
+**Test choice rationale:** Same within-subjects design as IR — Friedman test used
+for H8 and pairwise paired Wilcoxon with Bonferroni for H11.
+
+```{r h8-h11-wr}
+# ─────────────────────────────────────────────────────────────────────────────
+# H8 — Friedman test: does condition affect WR accuracy?
+# ─────────────────────────────────────────────────────────────────────────────
+wide_wr_fr <- condition_wr %>%
+  pivot_wider(id_cols = participant_id,
+              names_from  = condition,
+              values_from = wr_rate) %>%
+  select(participant_id, HH, HL, LH, LL) %>%
+  filter(complete.cases(.))
+
+wr_matrix   <- as.matrix(wide_wr_fr[, c("HH","HL","LH","LL")])
+friedman_wr <- friedman.test(wr_matrix)
+N_fr_wr     <- nrow(wr_matrix)
+W_wr        <- friedman_wr$statistic / (N_fr_wr * (k_fr - 1))  # Kendall's W
+
+cat("=== H8: Friedman Test — WR Accuracy by Condition ===\n")
+cat(sprintf("  χ²_F(%d, N=%d) = %.3f,  p = %.4f,  Kendall's W = %.4f\n",
+            friedman_wr$parameter, N_fr_wr,
+            friedman_wr$statistic, friedman_wr$p.value, W_wr))
+cat(sprintf("  Decision: %s\n\n",
+            if (friedman_wr$p.value < 0.05)
+              "REJECT H0 — condition significantly affects WR"
+            else "FAIL TO REJECT H0"))
+
+condition_wr %>%
+  group_by(condition) %>%
+  summarise(N      = n(),
+            Mean   = round(mean(wr_rate,   na.rm = TRUE), 4),
+            Median = round(median(wr_rate, na.rm = TRUE), 4),
+            SD     = round(sd(wr_rate,     na.rm = TRUE), 4),
+            .groups = "drop") %>%
+  arrange(desc(Median)) %>%
+  kable(caption = "WR accuracy by condition (H8 / H11)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H11 — Pairwise paired Wilcoxon + Bonferroni post-hoc
+# ─────────────────────────────────────────────────────────────────────────────
+cat("=== H11: Pairwise paired Wilcoxon post-hoc — WR (Holm) ===\n\n")
+
+wr_pairs <- list(
+  c("HH","HL"), c("HH","LH"), c("HH","LL"),
+  c("HL","LH"), c("HL","LL"), c("LH","LL")
+)
+
+ph_wr <- lapply(wr_pairs, function(p) {
+  x     <- wide_wr_fr[[p[1]]]; y <- wide_wr_fr[[p[2]]]
+  valid <- !is.na(x) & !is.na(y)
+  w     <- wilcox.test(x[valid], y[valid], paired = TRUE, exact = FALSE)
+  data.frame(
+    Comparison = paste(p[1], "-", p[2]),
+    V          = round(w$statistic, 1),
+    p_raw      = round(w$p.value,   4),
+    n          = sum(valid)
+  )
+}) %>% bind_rows()
+
+ph_wr$p_holm      <- round(p.adjust(ph_wr$p_raw, method = "holm"), 4)
+ph_wr$Significant <- ph_wr$p_holm < 0.05
+
+ph_wr %>%
+  kable(caption = "H11: Pairwise paired Wilcoxon — WR accuracy (Holm corrected)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H9 & H10 — Wilcoxon paired contrasts (same structure as H2, H3)
+# ─────────────────────────────────────────────────────────────────────────────
+wide_wr <- make_wide_contrasts(condition_wr, "wr_rate")
+c_h9    <- run_contrast(wide_wr, "high_subj", "low_subj",
+                        "H9: High-Subj > Low-Subj (WR)")
+c_h10   <- run_contrast(wide_wr, "high_obj",  "low_obj",
+                        "H10: High-Obj > Low-Obj (WR)")
+
+cat("\n=== H9: Subject noun effect on WR ===\n")
+cat(sprintf("  High-Subject mean = %.4f | Low-Subject mean = %.4f\n",
+            c_h9$mean_high, c_h9$mean_low))
+cat(sprintf("  Wilcoxon V = %.1f,  p = %.4f,  r = %.3f  (N = %d)\n",
+            c_h9$w$statistic, c_h9$w$p.value, c_h9$r, c_h9$n))
+cat(sprintf("  Decision: %s\n\n",
+            if (c_h9$w$p.value < 0.05) "REJECT H0" else "FAIL TO REJECT H0"))
+
+cat("=== H10: Object noun effect on WR ===\n")
+cat(sprintf("  High-Object mean = %.4f | Low-Object mean = %.4f\n",
+            c_h10$mean_high, c_h10$mean_low))
+cat(sprintf("  Wilcoxon V = %.1f,  p = %.4f,  r = %.3f  (N = %d)\n",
+            c_h10$w$statistic, c_h10$w$p.value, c_h10$r, c_h10$n))
+cat(sprintf("  Decision: %s\n\n",
+            if (c_h10$w$p.value < 0.05) "REJECT H0" else "FAIL TO REJECT H0"))
+
+write.csv(data.frame(
+  H            = c("H8","H9","H10"),
+  Test         = c("Friedman","Wilcoxon paired","Wilcoxon paired"),
+  Statistic    = c(sprintf("χ²_F=%.3f", friedman_wr$statistic),
+                   sprintf("V=%.1f",    c_h9$w$statistic),
+                   sprintf("V=%.1f",    c_h10$w$statistic)),
+  df_or_N      = c(friedman_wr$parameter, c_h9$n, c_h10$n),
+  p_value      = round(c(friedman_wr$p.value, c_h9$w$p.value, c_h10$w$p.value), 6),
+  effect       = round(c(W_wr, c_h9$r, c_h10$r), 4),
+  effect_label = c("Kendall's W", "r", "r"),
+  sig          = c(friedman_wr$p.value < .05, c_h9$w$p.value < .05, c_h10$w$p.value < .05)
+), file.path(output_dir, "H8_H9_H10_WR.csv"), row.names = FALSE)
+write.csv(ph_wr, file.path(output_dir, "H11_Dunn_WR.csv"), row.names = FALSE)
+```
+
+---
+
+
+# Step 18 — Positional asymmetry: Subject vs Object effect size (H_POS)
+
+**Hypothesis:** The Subject-noun effect (H2 effect size r) is larger than the Object-noun effect (H3 effect size r), reflecting primacy of sentence-initial encoding.
+
+```{r h-pos}
+# ─────────────────────────────────────────────────────────────────────────────
+# H_POS is not a significance test — it is an effect size comparison.
+# We compare r from H2 (subject effect) vs r from H3 (object effect) on IR,
+# and r from H9 vs r from H10 on WR.
+# ─────────────────────────────────────────────────────────────────────────────
+cat("=== H_POS: Subject vs Object positional asymmetry ===\n\n")
+
+cat("IR (corrected memorability):\n")
+cat(sprintf("  Subject effect (H2): r = %.3f\n", c_h2$r))
+cat(sprintf("  Object  effect (H3): r = %.3f\n", c_h3$r))
+cat(sprintf("  Difference (Subj − Obj): %.3f\n", c_h2$r - c_h3$r))
+if (c_h2$r > c_h3$r) {
+  cat("  → Subject noun has LARGER effect → supports H_POS\n\n")
+} else if (c_h3$r > c_h2$r) {
+  cat("  → Object noun has LARGER effect → reverses H_POS\n\n")
+} else {
+  cat("  → Effects approximately equal → H_POS not supported\n\n")
+}
+
+cat("WR accuracy:\n")
+cat(sprintf("  Subject effect (H9):  r = %.3f\n", c_h9$r))
+cat(sprintf("  Object  effect (H10): r = %.3f\n", c_h10$r))
+cat(sprintf("  Difference (Subj − Obj): %.3f\n", c_h9$r - c_h10$r))
+
+write.csv(data.frame(
+  DV            = c("IR","WR"),
+  Subject_r     = round(c(c_h2$r, c_h9$r),          3),
+  Object_r      = round(c(c_h3$r, c_h10$r),          3),
+  Difference    = round(c(c_h2$r - c_h3$r, c_h9$r - c_h10$r), 3),
+  Subject_larger = c(c_h2$r > c_h3$r, c_h9$r > c_h10$r)
+), file.path(output_dir, "H_POS_positional_asymmetry.csv"), row.names = FALSE)
+```
+
+---
+
+
+# Step 19 — Voice effects on IR and WR (H5, H6) + Holm correction
+
+**Hypotheses tested in this block:**
+
+- **H5** Active voice → higher corrected IR than Passive voice
+- **H6** Active voice → higher WR accuracy than Passive voice
+
+These two tests form one family — Holm correction applied across H5 and H6 together.
+
+```{r h5-h6-voice}
+# ─────────────────────────────────────────────────────────────────────────────
+# Collapse across condition within each participant to get one score per voice.
+# Paired Wilcoxon: each participant has one Active score and one Passive score.
+# ─────────────────────────────────────────────────────────────────────────────
+voice_ir_wide <- participant_scores %>%
+  filter(!is.na(voice_label), !is.na(corrected_mem)) %>%
+  group_by(participant_id, voice_label) %>%
+  summarise(corrected_mem = mean(corrected_mem, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = voice_label, values_from = corrected_mem) %>%
+  filter(!is.na(Active) & !is.na(Passive))
+
+voice_wr_wide <- participant_scores %>%
+  filter(!is.na(voice_label), !is.na(wr_rate)) %>%
+  group_by(participant_id, voice_label) %>%
+  summarise(wr_rate = mean(wr_rate, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = voice_label, values_from = wr_rate) %>%
+  filter(!is.na(Active) & !is.na(Passive))
+
+# ── H5 ────────────────────────────────────────────────────────────────────────
+w_h5 <- wilcox.test(voice_ir_wide$Active, voice_ir_wide$Passive,
+                    paired = TRUE, alternative = "greater", exact = FALSE)
+r_h5 <- abs(qnorm(w_h5$p.value / 2)) / sqrt(nrow(voice_ir_wide))
+
+# ── H6 ────────────────────────────────────────────────────────────────────────
+w_h6 <- wilcox.test(voice_wr_wide$Active, voice_wr_wide$Passive,
+                    paired = TRUE, alternative = "greater", exact = FALSE)
+r_h6 <- abs(qnorm(w_h6$p.value / 2)) / sqrt(nrow(voice_wr_wide))
+
+# ── Holm correction across H5 and H6 ─────────────────────────────────────────
+p_voice_raw  <- c(H5 = w_h5$p.value, H6 = w_h6$p.value)
+p_voice_holm <- p.adjust(p_voice_raw, method = "holm")
+
+cat("=== H5 & H6: Voice effects on IR and WR (Holm correction) ===\n\n")
+cat(sprintf("H5 — Active vs Passive on IR:\n"))
+cat(sprintf("  Active mean = %.4f | Passive mean = %.4f\n",
+            mean(voice_ir_wide$Active), mean(voice_ir_wide$Passive)))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_holm = %.4f,  r = %.3f\n",
+            w_h5$statistic, w_h5$p.value, p_voice_holm["H5"], r_h5))
+cat(sprintf("  Decision (after Holm): %s\n\n",
+            if (p_voice_holm["H5"] < 0.05) "REJECT H0 — Active > Passive on IR"
+            else "FAIL TO REJECT H0"))
+
+cat(sprintf("H6 — Active vs Passive on WR:\n"))
+cat(sprintf("  Active mean = %.4f | Passive mean = %.4f\n",
+            mean(voice_wr_wide$Active), mean(voice_wr_wide$Passive)))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_holm = %.4f,  r = %.3f\n",
+            w_h6$statistic, w_h6$p.value, p_voice_holm["H6"], r_h6))
+cat(sprintf("  Decision (after Holm): %s\n\n",
+            if (p_voice_holm["H6"] < 0.05) "REJECT H0 — Active > Passive on WR"
+            else "FAIL TO REJECT H0"))
+
+write.csv(data.frame(
+  H        = c("H5","H6"),
+  DV       = c("IR (corrected)","WR accuracy"),
+  V        = round(c(w_h5$statistic, w_h6$statistic), 1),
+  p_raw    = round(p_voice_raw,  6),
+  p_holm   = round(p_voice_holm, 6),
+  r        = round(c(r_h5, r_h6), 3),
+  sig_holm = p_voice_holm < 0.05
+), file.path(output_dir, "H5_H6_voice.csv"), row.names = FALSE)
+```
+
+---
+# Step 20 — Condition × Voice interaction on IR (H7)
+
+**Hypothesis:** The condition effect on corrected IR is larger (higher η²) in Active voice than Passive voice — i.e. word memorability matters more for active sentences.
+
+```{r h7-interaction}
+# ─────────────────────────────────────────────────────────────────────────────
+# Approach: run KW separately within Active and within Passive.
+# Compare the η² values — if Active η² > Passive η², H7 is supported.
+# This is an effect size comparison, not a formal interaction test.
+# ─────────────────────────────────────────────────────────────────────────────
+ps_active  <- participant_scores %>%
+  filter(voice_label == "Active",
+         condition %in% c("HH","HL","LH","LL"),
+         !is.na(corrected_mem))
+
+ps_passive <- participant_scores %>%
+  filter(voice_label == "Passive",
+         condition %in% c("HH","HL","LH","LL"),
+         !is.na(corrected_mem))
+
+kw_act <- kruskal.test(corrected_mem ~ condition, data = ps_active)
+kw_pas <- kruskal.test(corrected_mem ~ condition, data = ps_passive)
+
+# FIX: use number of rows
+N_a <- nrow(ps_active)
+N_p <- nrow(ps_passive)
+
+# FIX: correct formula
+eta2_act <- round((kw_act$statistic - kw_act$parameter) / (N_a - kw_act$parameter), 4)
+eta2_pas <- round((kw_pas$statistic - kw_pas$parameter) / (N_p - kw_pas$parameter), 4)
+
+cat("=== H7: Condition × Voice interaction on IR (stratified KW) ===\n\n")
+
+int_df <- data.frame(
+  Voice   = c("Active", "Passive"),
+  chi_sq  = round(c(kw_act$statistic, kw_pas$statistic), 3),
+  df      = c(kw_act$parameter, kw_pas$parameter),
+  p_value = round(c(kw_act$p.value,   kw_pas$p.value),   4),
+  eta2_H  = c(eta2_act, eta2_pas),
+  sig     = c(kw_act$p.value < .05, kw_pas$p.value < .05)
+)
+
+int_df %>%
+  kable(caption = "H7: Stratified KW — condition effect within each voice") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+cat(sprintf("\nη² Active = %.4f | η² Passive = %.4f\n", eta2_act, eta2_pas))
+if (eta2_act > eta2_pas) {
+  cat("→ Condition effect is LARGER in Active voice → supports H7\n")
+} else {
+  cat("→ Condition effect is NOT larger in Active → H7 not supported\n")
+}
+cat("\nNote: This is a descriptive effect size comparison, not a formal interaction test.\n")
+
+write.csv(int_df, file.path(output_dir, "H7_stratified_KW.csv"), row.names = FALSE)
+```
+
+---
+
+# Step 21 — Reaction Time IR (H_RT1 to H_RT5) + BH correction
+
+**Hypotheses tested in this block:**
+
+- **H_RT1** Condition significantly affects RT_IR (HH fastest)
+- **H_RT2** High-Subject sentences produce faster RT_IR than Low-Subject
+- **H_RT3** High-Object sentences produce faster RT_IR than Low-Object
+- **H_RT4** Active voice produces faster RT_IR than Passive
+- **H_RT5** Higher corrected memorability (Pr) correlates negatively with RT_IR
+
+BH (Benjamini-Hochberg / FDR) correction applied across all 5 RT_IR tests.
+
+```{r h-rt-ir}
+
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT1 — KW: does condition affect RT_IR?
+# ─────────────────────────────────────────────────────────────────────────────
+kw_rt_ir   <- kruskal.test(rt_IR ~ condition, data = condition_rt_ir)
+eta2_rt_ir <- kw_eta2(kw_rt_ir, nrow(condition_rt_ir))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT2 & H_RT3 — RT contrasts use two.sided (exploratory, direction uncertain)
+# make_wide_contrasts already filters to complete cases (all 4 conditions present)
+# high_subj / low_subj columns contain arithmetic means — no partial averages
+#
+# For RT: "high memorability" means LOWER (faster) RT.
+# We use two.sided and report direction from means — safer for exploratory tests.
+# ─────────────────────────────────────────────────────────────────────────────
+wide_rt_ir <- make_wide_contrasts(condition_rt_ir, "rt_IR")
+
+# run_contrast with alternative="two.sided" for RT hypotheses
+c_rt2 <- run_contrast(wide_rt_ir, "high_subj", "low_subj",
+                      alternative = "two.sided")
+c_rt3 <- run_contrast(wide_rt_ir, "high_obj",  "low_obj",
+                      alternative = "two.sided")
+
+# Unpack for downstream use
+w_rt2 <- c_rt2$w;  r_rt2 <- c_rt2$r
+w_rt3 <- c_rt3$w;  r_rt3 <- c_rt3$r
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT4 — Voice effect on RT_IR (two.sided — exploratory)
+# ─────────────────────────────────────────────────────────────────────────────
+voice_rt_ir_wide <- participant_scores %>%
+  filter(!is.na(voice_label), !is.na(mean_rt_IR)) %>%
+  group_by(participant_id, voice_label) %>%
+  summarise(rt_IR = mean(mean_rt_IR, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = voice_label, values_from = rt_IR) %>%
+  filter(!is.na(Active) & !is.na(Passive))
+
+w_rt4 <- wilcox.test(voice_rt_ir_wide$Active, voice_rt_ir_wide$Passive,
+                     paired = TRUE, alternative = "two.sided", exact = FALSE)
+r_rt4 <- abs(qnorm(w_rt4$p.value / 2)) / sqrt(nrow(voice_rt_ir_wide))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT5 — Spearman correlation: higher Pr → shorter RT_IR (negative ρ expected)
+# ─────────────────────────────────────────────────────────────────────────────
+ppt_pr_rt <- participant_scores %>%
+  group_by(participant_id) %>%
+  summarise(mean_Pr    = mean(corrected_mem, na.rm = TRUE),
+            mean_RT_IR = mean(mean_rt_IR,    na.rm = TRUE),
+            .groups    = "drop") %>%
+  filter(!is.na(mean_Pr) & !is.na(mean_RT_IR))
+
+cor_rt5 <- cor.test(ppt_pr_rt$mean_Pr, ppt_pr_rt$mean_RT_IR,
+                    method = "spearman", exact = FALSE)
+
+# ── BH correction across all 5 RT_IR tests ───────────────────────────────────
+p_rt_ir_raw <- c(H_RT1 = kw_rt_ir$p.value, H_RT2 = w_rt2$p.value,
+                 H_RT3 = w_rt3$p.value,    H_RT4 = w_rt4$p.value,
+                 H_RT5 = cor_rt5$p.value)
+p_rt_ir_bh  <- p.adjust(p_rt_ir_raw, method = "BH")
+
+# ── Print results ─────────────────────────────────────────────────────────────
+cat("=== RT_IR Hypotheses (BH/FDR correction applied) ===\n\n")
+
+cat(sprintf("H_RT1 — KW: Condition affects RT_IR\n"))
+cat(sprintf("  χ²(%d) = %.3f,  p_raw = %.4f,  p_BH = %.4f,  η² = %.4f\n",
+            kw_rt_ir$parameter, kw_rt_ir$statistic,
+            p_rt_ir_raw["H_RT1"], p_rt_ir_bh["H_RT1"], eta2_rt_ir))
+condition_rt_ir %>%
+  group_by(condition) %>%
+  summarise(N = n(), Mean_RT = round(mean(rt_IR, na.rm=TRUE), 1),
+            Median_RT = round(median(rt_IR, na.rm=TRUE), 1), .groups="drop") %>%
+  arrange(Mean_RT) %>%
+  kable(caption = "H_RT1: RT_IR by condition (lower = faster)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+cat(sprintf("\nH_RT2 — Subject effect on RT_IR (two.sided, direction from means):\n"))
+cat(sprintf("  High-Subject mean RT = %.1f ms | Low-Subject mean RT = %.1f ms\n",
+            c_rt2$mean_high, c_rt2$mean_low))
+cat(sprintf("  Direction: %s memorability → faster RT\n",
+            if (c_rt2$mean_high < c_rt2$mean_low) "High-Subject" else "Low-Subject"))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_BH = %.4f,  r = %.3f  (N = %d)\n",
+            w_rt2$statistic, p_rt_ir_raw["H_RT2"], p_rt_ir_bh["H_RT2"],
+            r_rt2, c_rt2$n))
+
+cat(sprintf("\nH_RT3 — Object effect on RT_IR (two.sided, direction from means):\n"))
+cat(sprintf("  High-Object mean RT = %.1f ms | Low-Object mean RT = %.1f ms\n",
+            c_rt3$mean_high, c_rt3$mean_low))
+cat(sprintf("  Direction: %s memorability → faster RT\n",
+            if (c_rt3$mean_high < c_rt3$mean_low) "High-Object" else "Low-Object"))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_BH = %.4f,  r = %.3f  (N = %d)\n",
+            w_rt3$statistic, p_rt_ir_raw["H_RT3"], p_rt_ir_bh["H_RT3"],
+            r_rt3, c_rt3$n))
+
+cat(sprintf("\nH_RT4 — Voice effect on RT_IR (two.sided):\n"))
+cat(sprintf("  Active mean RT = %.1f ms | Passive mean RT = %.1f ms\n",
+            mean(voice_rt_ir_wide$Active), mean(voice_rt_ir_wide$Passive)))
+cat(sprintf("  Direction: %s voice is faster\n",
+            if (mean(voice_rt_ir_wide$Active) < mean(voice_rt_ir_wide$Passive))
+              "Active" else "Passive"))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_BH = %.4f,  r = %.3f\n",
+            w_rt4$statistic, p_rt_ir_raw["H_RT4"], p_rt_ir_bh["H_RT4"], r_rt4))
+
+cat(sprintf("\nH_RT5 — Spearman ρ (Pr vs RT_IR, expected negative):\n"))
+cat(sprintf("  ρ = %.4f,  p_raw = %.4f,  p_BH = %.4f  (N = %d)\n",
+            cor_rt5$estimate, p_rt_ir_raw["H_RT5"], p_rt_ir_bh["H_RT5"],
+            nrow(ppt_pr_rt)))
+
+# RT_IR bar chart
+p_rt_ir_cond <- condition_rt_ir %>%
+  group_by(condition) %>%
+  summarise(m  = mean(rt_IR, na.rm=TRUE),
+            ci = 1.96 * sd(rt_IR, na.rm=TRUE) / sqrt(n()),
+            .groups = "drop") %>%
+  mutate(condition = factor(condition, levels = c("HH","HL","LH","LL"))) %>%
+  ggplot(aes(x = condition, y = m, fill = condition)) +
+  geom_col(width = 0.65, alpha = 0.85, colour = "grey20") +
+  geom_errorbar(aes(ymin = m-ci, ymax = m+ci),
+                width = 0.2, linewidth = 0.9, colour = "grey30") +
+  scale_fill_manual(
+    values = c("HH"="#264653","HL"="#2A9D8F","LH"="#E9C46A","LL"="#E76F51"),
+    guide  = "none") +
+  scale_x_discrete(labels = c("HH"="HH\n(High–High)","HL"="HVL\n(High–Low)",
+                               "LH"="LVH\n(Low–High)","LL"="LVL\n(Low–Low)")) +
+  labs(title    = "H_RT1: IR Reaction Time by Condition",
+       subtitle = "Lower RT = faster recognition | Error bars = 95% CI",
+       x = "Condition", y = "Mean RT_IR (ms)") + th
+sv(p_rt_ir_cond, "P_RT_IR_by_Condition.png")
+
+write.csv(data.frame(
+  H         = names(p_rt_ir_raw),
+  p_raw     = round(p_rt_ir_raw, 6),
+  p_BH      = round(p_rt_ir_bh,  6),
+  sig_BH    = p_rt_ir_bh < 0.05
+), file.path(output_dir, "H_RT1_to_RT5_BH.csv"), row.names = FALSE)
+```
+
+---
+
+
+# Step 22 — Reaction Time WR (H_RT6, H_RT7, H_RT8, H_RT9) + BH correction
+
+**Hypotheses tested in this block:**
+
+- **H_RT6** Condition significantly affects RT_WR (HH fastest)
+- **H_RT7** Transformed trials (voice-changed repeats) produce longer RT_WR than exact repeats
+- **H_RT8** Active voice produces faster RT_WR than Passive
+- **H_RT9** Correct WR trials show shorter RT_WR than incorrect trials
+
+BH (FDR) correction applied across all 4 RT_WR tests.
+
+```{r h-rt-wr}
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT6 — KW: does condition affect RT_WR?
+# ─────────────────────────────────────────────────────────────────────────────
+kw_rt_wr   <- kruskal.test(rt_WR ~ condition, data = condition_rt_wr)
+eta2_rt_wr <- kw_eta2(kw_rt_wr, nrow(condition_rt_wr))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT7 — Transformed vs Exact-repeat RT_WR
+# Transformed: first-presentation voice ≠ repeat voice (e.g. _P shown, _A tested)
+# Exact:       same voice at both presentations
+# Derive wr_type by joining wr_events back to first_shown on sentence_id
+# ─────────────────────────────────────────────────────────────────────────────
+first_voice <- first_shown %>%
+  select(participant_id, sentence_id, first_voice = voice_label) %>%
+  distinct()
+
+wr_with_type <- wr_events %>%
+  mutate(sentence_id = paste0(stim_prefix, "_", stim_id)) %>%
+  left_join(first_voice, by = c("participant_id", "sentence_id")) %>%
+  mutate(
+    wr_type = case_when(
+      is.na(first_voice)           ~ NA_character_,
+      voice_label == first_voice   ~ "Exact",
+      voice_label != first_voice   ~ "Transformed",
+      TRUE                         ~ NA_character_
+    )
+  )
+
+rt7_wide <- wr_with_type %>%
+  filter(!is.na(rt_WR), wr_type %in% c("Exact","Transformed")) %>%
+  group_by(participant_id, wr_type) %>%
+  summarise(mean_rt = mean(rt_WR, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = wr_type, values_from = mean_rt) %>%
+  filter(!is.na(Exact) & !is.na(Transformed))
+
+w_rt7 <- wilcox.test(rt7_wide$Transformed, rt7_wide$Exact,
+                     paired = TRUE, alternative = "two.sided", exact = FALSE)
+r_rt7 <- abs(qnorm(w_rt7$p.value / 2)) / sqrt(nrow(rt7_wide))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT8 — Voice effect on RT_WR (two.sided — exploratory)
+# ─────────────────────────────────────────────────────────────────────────────
+voice_rt_wr_wide <- participant_scores %>%
+  filter(!is.na(voice_label), !is.na(mean_rt_WR)) %>%
+  group_by(participant_id, voice_label) %>%
+  summarise(rt_WR = mean(mean_rt_WR, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = voice_label, values_from = rt_WR) %>%
+  filter(!is.na(Active) & !is.na(Passive))
+
+w_rt8 <- wilcox.test(voice_rt_wr_wide$Active, voice_rt_wr_wide$Passive,
+                     paired = TRUE, alternative = "two.sided", exact = FALSE)
+r_rt8 <- abs(qnorm(w_rt8$p.value / 2)) / sqrt(nrow(voice_rt_wr_wide))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_RT9 — Correct vs Incorrect WR trials (two.sided — exploratory)
+# ─────────────────────────────────────────────────────────────────────────────
+rt9_wide <- wr_events %>%
+  filter(!is.na(rt_WR), !is.na(accuracy_WR),
+         condition %in% c("HH","HL","LH","LL")) %>%
+  mutate(trial_type = if_else(accuracy_WR == 1, "Correct", "Incorrect")) %>%
+  group_by(participant_id, trial_type) %>%
+  summarise(mean_rt = mean(rt_WR, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = trial_type, values_from = mean_rt) %>%
+  filter(!is.na(Correct) & !is.na(Incorrect))
+
+w_rt9 <- wilcox.test(rt9_wide$Incorrect, rt9_wide$Correct,
+                     paired = TRUE, alternative = "two.sided", exact = FALSE)
+r_rt9 <- abs(qnorm(w_rt9$p.value / 2)) / sqrt(nrow(rt9_wide))
+
+# ── BH correction across all 4 RT_WR tests ───────────────────────────────────
+p_rt_wr_raw <- c(H_RT6 = kw_rt_wr$p.value, H_RT7 = w_rt7$p.value,
+                 H_RT8 = w_rt8$p.value,    H_RT9 = w_rt9$p.value)
+p_rt_wr_bh  <- p.adjust(p_rt_wr_raw, method = "BH")
+
+# ── Print results ─────────────────────────────────────────────────────────────
+cat("=== RT_WR Hypotheses (BH/FDR correction applied) ===\n\n")
+
+cat(sprintf("H_RT6 — KW: Condition affects RT_WR\n"))
+cat(sprintf("  χ²(%d) = %.3f,  p_raw = %.4f,  p_BH = %.4f,  η² = %.4f\n",
+            kw_rt_wr$parameter, kw_rt_wr$statistic,
+            p_rt_wr_raw["H_RT6"], p_rt_wr_bh["H_RT6"], eta2_rt_wr))
+condition_rt_wr %>%
+  group_by(condition) %>%
+  summarise(N=n(), Mean_RT=round(mean(rt_WR,na.rm=TRUE),1),
+            Median_RT=round(median(rt_WR,na.rm=TRUE),1), .groups="drop") %>%
+  arrange(Mean_RT) %>%
+  kable(caption = "H_RT6: RT_WR by condition") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+cat(sprintf("\nH_RT7 — Transformed vs Exact repeat RT_WR (two.sided):\n"))
+cat(sprintf("  Exact mean RT = %.1f ms | Transformed mean RT = %.1f ms\n",
+            mean(rt7_wide$Exact), mean(rt7_wide$Transformed)))
+cat(sprintf("  Direction: %s trials are slower\n",
+            if (mean(rt7_wide$Transformed) > mean(rt7_wide$Exact))
+              "Transformed" else "Exact"))
+cat(sprintf("  N participants with both types: %d\n", nrow(rt7_wide)))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_BH = %.4f,  r = %.3f\n",
+            w_rt7$statistic, p_rt_wr_raw["H_RT7"], p_rt_wr_bh["H_RT7"], r_rt7))
+
+cat(sprintf("\nH_RT8 — Voice effect on RT_WR (two.sided):\n"))
+cat(sprintf("  Active mean RT = %.1f ms | Passive mean RT = %.1f ms\n",
+            mean(voice_rt_wr_wide$Active), mean(voice_rt_wr_wide$Passive)))
+cat(sprintf("  Direction: %s voice is faster\n",
+            if (mean(voice_rt_wr_wide$Active) < mean(voice_rt_wr_wide$Passive))
+              "Active" else "Passive"))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_BH = %.4f,  r = %.3f\n",
+            w_rt8$statistic, p_rt_wr_raw["H_RT8"], p_rt_wr_bh["H_RT8"], r_rt8))
+
+cat(sprintf("\nH_RT9 — Correct vs Incorrect RT_WR (two.sided):\n"))
+cat(sprintf("  Correct mean RT = %.1f ms | Incorrect mean RT = %.1f ms\n",
+            mean(rt9_wide$Correct), mean(rt9_wide$Incorrect)))
+cat(sprintf("  Direction: %s trials are slower\n",
+            if (mean(rt9_wide$Incorrect) > mean(rt9_wide$Correct))
+              "Incorrect" else "Correct"))
+cat(sprintf("  N participants with both: %d\n", nrow(rt9_wide)))
+cat(sprintf("  V = %.1f,  p_raw = %.4f,  p_BH = %.4f,  r = %.3f\n",
+            w_rt9$statistic, p_rt_wr_raw["H_RT9"], p_rt_wr_bh["H_RT9"], r_rt9))
+
+# RT_WR bar chart
+p_rt_wr_cond <- condition_rt_wr %>%
+  group_by(condition) %>%
+  summarise(m  = mean(rt_WR, na.rm=TRUE),
+            ci = 1.96 * sd(rt_WR, na.rm=TRUE) / sqrt(n()),
+            .groups = "drop") %>%
+  mutate(condition = factor(condition, levels = c("HH","HL","LH","LL"))) %>%
+  ggplot(aes(x = condition, y = m, fill = condition)) +
+  geom_col(width = 0.65, alpha = 0.85, colour = "grey20") +
+  geom_errorbar(aes(ymin = m-ci, ymax = m+ci),
+                width = 0.2, linewidth = 0.9, colour = "grey30") +
+  scale_fill_manual(
+    values = c("HH"="#264653","HL"="#2A9D8F","LH"="#E9C46A","LL"="#E76F51"),
+    guide  = "none") +
+  scale_x_discrete(labels = c("HH"="HH\n(High–High)","HL"="HVL\n(High–Low)",
+                               "LH"="LVH\n(Low–High)","LL"="LVL\n(Low–Low)")) +
+  labs(title    = "H_RT6: WR Reaction Time by Condition",
+       subtitle = "Lower RT = faster judgment | Error bars = 95% CI",
+       x = "Condition", y = "Mean RT_WR (ms)") + th
+sv(p_rt_wr_cond, "P_RT_WR_by_Condition.png")
+
+write.csv(data.frame(
+  H      = names(p_rt_wr_raw),
+  p_raw  = round(p_rt_wr_raw, 4),
+  p_BH   = round(p_rt_wr_bh,  4),
+  sig_BH = p_rt_wr_bh < 0.05
+), file.path(output_dir, "H_RT6_to_RT9_BH.csv"), row.names = FALSE)
+```
+
+---
+# Step 23 — Block effects (H_BLK1, H_BLK2) + Holm correction
+
+**Hypotheses:**
+
+- **H_BLK1** Corrected IR memorability changes across the three experimental blocks
+- **H_BLK2** WR accuracy changes across blocks
+
+Holm correction applied across H_BLK1 and H_BLK2.
+
+```{r h-block}
+# ── Build block-level scores ──────────────────────────────────────────────────
+fa_per_ppt <- participant_scores %>%
+  group_by(participant_id) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(participant_id, fa_rate)
+
+block_ir <- ir_events %>%
+  filter(!is.na(hit), condition %in% c("HH","HL","LH","LL")) %>%
+  group_by(participant_id, block_num) %>%
+  summarise(hit_rate = mean(hit, na.rm = TRUE), .groups = "drop") %>%
+  left_join(fa_per_ppt, by = "participant_id") %>%
+  mutate(corrected_mem = hit_rate - fa_rate)
+
+block_wr <- wr_events %>%
+  filter(!is.na(accuracy_WR), condition %in% c("HH","HL","LH","LL")) %>%
+  group_by(participant_id, block_num) %>%
+  summarise(wr_rate = mean(accuracy_WR, na.rm = TRUE), .groups = "drop")
+
+# ── Filter to complete blocks only (participant must have all 3 blocks) ───────
+# Friedman requires complete blocks — every participant must appear in block 1, 2, 3
+complete_blk_ir <- block_ir %>%
+  group_by(participant_id) %>%
+  filter(n() == 3) %>%
+  ungroup()
+
+complete_blk_wr <- block_wr %>%
+  group_by(participant_id) %>%
+  filter(n() == 3) %>%
+  ungroup()
+
+cat("Participants with all 3 blocks (IR):", n_distinct(complete_blk_ir$participant_id), "\n")
+cat("Participants with all 3 blocks (WR):", n_distinct(complete_blk_wr$participant_id), "\n")
+
+# ── H_BLK1 — Friedman: IR across blocks ──────────────────────────────────────
+friedman_blk_ir <- friedman.test(
+  corrected_mem ~ block_num | participant_id,
+  data = complete_blk_ir
+)
+
+N_blk_ir <- n_distinct(complete_blk_ir$participant_id)
+W_blk_ir <- round(friedman_blk_ir$statistic / (N_blk_ir * (3 - 1)), 4)
+
+# ── H_BLK2 — Friedman: WR across blocks ──────────────────────────────────────
+friedman_blk_wr <- friedman.test(
+  wr_rate ~ block_num | participant_id,
+  data = complete_blk_wr
+)
+
+N_blk_wr <- n_distinct(complete_blk_wr$participant_id)
+W_blk_wr <- round(friedman_blk_wr$statistic / (N_blk_wr * (3 - 1)), 4)
+
+# ── Holm correction across H_BLK1 and H_BLK2 ─────────────────────────────────
+p_blk_raw  <- c(H_BLK1 = friedman_blk_ir$p.value,
+                H_BLK2 = friedman_blk_wr$p.value)
+p_blk_holm <- p.adjust(p_blk_raw, method = "holm")
+
+# ── Print results ─────────────────────────────────────────────────────────────
+cat("=== H_BLK1 & H_BLK2: Block effects — Friedman (Holm correction) ===\n\n")
+
+cat(sprintf("H_BLK1 — Friedman: IR across blocks\n"))
+cat(sprintf("  χ²(%d) = %.3f,  p_raw = %.4f,  p_holm = %.4f,  W = %.4f\n",
+            friedman_blk_ir$parameter, friedman_blk_ir$statistic,
+            p_blk_raw["H_BLK1"], p_blk_holm["H_BLK1"], W_blk_ir))
+cat(sprintf("  Decision: %s\n\n",
+            if (p_blk_holm["H_BLK1"] < 0.05)
+              "REJECT H0 — IR changes across blocks"
+            else "FAIL TO REJECT H0"))
+
+complete_blk_ir %>%
+  group_by(block_num) %>%
+  summarise(
+    N        = n(),
+    Mean_Pr  = round(mean(corrected_mem, na.rm = TRUE), 4),
+    SD_Pr    = round(sd(corrected_mem,   na.rm = TRUE), 4),
+    Median   = round(median(corrected_mem, na.rm = TRUE), 4),
+    .groups  = "drop"
+  ) %>%
+  kable(caption = "H_BLK1: Corrected IR by block") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+cat(sprintf("H_BLK2 — Friedman: WR accuracy across blocks\n"))
+cat(sprintf("  χ²(%d) = %.3f,  p_raw = %.4f,  p_holm = %.4f,  W = %.4f\n",
+            friedman_blk_wr$parameter, friedman_blk_wr$statistic,
+            p_blk_raw["H_BLK2"], p_blk_holm["H_BLK2"], W_blk_wr))
+cat(sprintf("  Decision: %s\n\n",
+            if (p_blk_holm["H_BLK2"] < 0.05)
+              "REJECT H0 — WR changes across blocks"
+            else "FAIL TO REJECT H0"))
+
+complete_blk_wr %>%
+  group_by(block_num) %>%
+  summarise(
+    N        = n(),
+    Mean_WR  = round(mean(wr_rate, na.rm = TRUE), 4),
+    SD_WR    = round(sd(wr_rate,   na.rm = TRUE), 4),
+    Median   = round(median(wr_rate, na.rm = TRUE), 4),
+    .groups  = "drop"
+  ) %>%
+  kable(caption = "H_BLK2: WR accuracy by block") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ── Post-hoc: pairwise Wilcoxon + Holm (only if Friedman significant) ─────────
+if (p_blk_holm["H_BLK1"] < 0.05) {
+  cat("\nH_BLK1 post-hoc — Pairwise Wilcoxon + Holm:\n")
+  ph_blk_ir <- pairwise.wilcox.test(
+    x               = complete_blk_ir$corrected_mem,
+    g               = complete_blk_ir$block_num,
+    paired          = TRUE,
+    p.adjust.method = "holm"
+  )
+  print(ph_blk_ir$p.value)
+}
+
+if (p_blk_holm["H_BLK2"] < 0.05) {
+  cat("\nH_BLK2 post-hoc — Pairwise Wilcoxon + Holm:\n")
+  ph_blk_wr <- pairwise.wilcox.test(
+    x               = complete_blk_wr$wr_rate,
+    g               = complete_blk_wr$block_num,
+    paired          = TRUE,
+    p.adjust.method = "holm"
+  )
+  print(ph_blk_wr$p.value)
+}
+
+# ── Block trend plot ──────────────────────────────────────────────────────────
+block_sum_ir <- complete_blk_ir %>%
+  group_by(block_num) %>%
+  summarise(
+    m  = mean(corrected_mem, na.rm = TRUE),
+    ci = 1.96 * sd(corrected_mem, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+
+block_sum_wr <- complete_blk_wr %>%
+  group_by(block_num) %>%
+  summarise(
+    m  = mean(wr_rate, na.rm = TRUE),
+    ci = 1.96 * sd(wr_rate, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+
+p_block <- bind_rows(
+  block_sum_ir %>% mutate(DV = "IR (corrected Pr)"),
+  block_sum_wr %>% mutate(DV = "WR Accuracy")
+) %>%
+  ggplot(aes(x = factor(block_num), y = m,
+             colour = DV, group = DV)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 4) +
+  geom_errorbar(aes(ymin = m - ci, ymax = m + ci),
+                width = 0.1, linewidth = 0.8) +
+  scale_colour_manual(
+    values = c("IR (corrected Pr)" = "#2A9D8F",
+               "WR Accuracy"       = "#E76F51")
+  ) +
+  scale_x_discrete(labels = c("1" = "Block 1",
+                               "2" = "Block 2",
+                               "3" = "Block 3")) +
+  labs(
+    title    = "H_BLK1 & H_BLK2: Performance Across Blocks",
+    subtitle = "Friedman test | Error bars = 95% CI | Complete cases only",
+    x = "Block", y = "Score", colour = NULL
+  ) + th
+
+sv(p_block, "P_Block_Effects.png")
+
+# ── Save ──────────────────────────────────────────────────────────────────────
+write.csv(
+  data.frame(
+    H          = names(p_blk_raw),
+    chi_sq     = round(c(friedman_blk_ir$statistic,
+                         friedman_blk_wr$statistic), 3),
+    df         = c(friedman_blk_ir$parameter,
+                   friedman_blk_wr$parameter),
+    p_raw      = round(p_blk_raw,  4),
+    p_holm     = round(p_blk_holm, 4),
+    Kendall_W  = c(W_blk_ir, W_blk_wr),
+    sig_holm   = p_blk_holm < 0.05
+  ),
+  file.path(output_dir, "H_BLK_block_effects.csv"),
+  row.names = FALSE
+)
+```
+
+---
+# Step 24 — Ancillary: FA rate, IR–WR correlation, Miss rate (H_FA, H_CORR1, H_CORR2, H_MISS) + Holm
+
+**Hypotheses:**
+
+- **H_FA** FA rate is higher for High-memorability conditions (trial-level test)
+- **H_CORR1** Overall IR and WR positively correlated across participants (Spearman)
+- **H_CORR2** IR–WR correlation is stronger in HH than LL
+- **H_MISS** Miss rate is higher for LL than HH
+
+Holm correction across H_FA, H_CORR1, H_MISS (H_CORR2 is descriptive, not a significance test).
+
+```{r h-ancillary}
+# ─────────────────────────────────────────────────────────────────────────────
+# H_FA — Does condition of first-presentation predict false alarm rate?
+#
+# FIX: Original code used trial-level KW (violates independence — same
+# participant contributes trials across all 4 conditions).
+# Correct: aggregate to participant-level FA rate per condition, then Friedman.
+# ─────────────────────────────────────────────────────────────────────────────
+fa_by_cond <- fa_events %>%
+  filter(condition %in% c("HH","HL","LH","LL")) %>%
+  group_by(participant_id, condition) %>%
+  summarise(fa_rate = mean(as.numeric(false_alarm), na.rm = TRUE),
+            .groups = "drop")
+
+wide_fa_fr <- fa_by_cond %>%
+  pivot_wider(id_cols = participant_id,
+              names_from  = condition,
+              values_from = fa_rate) %>%
+  select(participant_id, HH, HL, LH, LL) %>%
+  filter(complete.cases(.))
+
+fa_matrix   <- as.matrix(wide_fa_fr[, c("HH","HL","LH","LL")])
+friedman_fa <- friedman.test(fa_matrix)
+N_fr_fa     <- nrow(fa_matrix)
+W_fa        <- friedman_fa$statistic / (N_fr_fa * (4 - 1))
+
+fa_by_cond %>%
+  group_by(condition) %>%
+  summarise(N       = n(),
+            Mean_FA = round(mean(fa_rate, na.rm = TRUE), 4),
+            SD_FA   = round(sd(fa_rate,   na.rm = TRUE), 4),
+            .groups = "drop") %>%
+  arrange(desc(Mean_FA)) %>%
+  kable(caption = "H_FA: False alarm rate by condition (participant-level means)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_CORR1 — Spearman ρ: overall IR vs WR across participants
+# ─────────────────────────────────────────────────────────────────────────────
+ppt_ir_wr <- participant_scores %>%
+  group_by(participant_id) %>%
+  summarise(mean_Pr = mean(corrected_mem, na.rm=TRUE),
+            mean_WR = mean(wr_rate,       na.rm=TRUE),
+            .groups = "drop") %>%
+  filter(!is.na(mean_Pr) & !is.na(mean_WR))
+
+corr1 <- cor.test(ppt_ir_wr$mean_Pr, ppt_ir_wr$mean_WR,
+                  method="spearman", exact=FALSE)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_CORR2 — Spearman ρ per condition (descriptive, no correction needed)
+# ─────────────────────────────────────────────────────────────────────────────
+corr_by_cond <- participant_scores %>%
+  filter(!is.na(corrected_mem), !is.na(wr_rate),
+         condition %in% c("HH","HL","LH","LL")) %>%
+  group_by(condition) %>%
+  summarise(N   = n(),
+            rho = round(cor(corrected_mem, wr_rate,
+                            method="spearman", use="complete.obs"), 3),
+            .groups = "drop")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# H_MISS — Does condition affect participant-level miss rate?
+#
+# FIX: KW on long-format data ignores within-subjects structure.
+# Correct: pivot wide and use Friedman — same participant in all 4 conditions.
+# ─────────────────────────────────────────────────────────────────────────────
+miss_by_cond <- ir_events %>%
+  filter(condition %in% c("HH","HL","LH","LL")) %>%
+  group_by(participant_id, condition) %>%
+  summarise(miss_rate = mean(!hit, na.rm = TRUE), .groups = "drop")
+
+wide_miss_fr <- miss_by_cond %>%
+  pivot_wider(id_cols = participant_id,
+              names_from  = condition,
+              values_from = miss_rate) %>%
+  select(participant_id, HH, HL, LH, LL) %>%
+  filter(complete.cases(.))
+
+miss_matrix   <- as.matrix(wide_miss_fr[, c("HH","HL","LH","LL")])
+friedman_miss <- friedman.test(miss_matrix)
+N_fr_miss     <- nrow(miss_matrix)
+W_miss        <- friedman_miss$statistic / (N_fr_miss * (4 - 1))
+
+miss_by_cond %>%
+  group_by(condition) %>%
+  summarise(N         = n(),
+            Mean_Miss = round(mean(miss_rate, na.rm = TRUE), 4),
+            SD_Miss   = round(sd(miss_rate,   na.rm = TRUE), 4),
+            .groups   = "drop") %>%
+  arrange(desc(Mean_Miss)) %>%
+  kable(caption = "H_MISS: Miss rate by condition (participant-level means)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+# ── Holm correction across H_FA, H_CORR1, H_MISS ─────────────────────────────
+p_anc_raw  <- c(H_FA    = friedman_fa$p.value,
+                H_CORR1 = corr1$p.value,
+                H_MISS  = friedman_miss$p.value)
+p_anc_holm <- p.adjust(p_anc_raw, method = "holm")
+
+cat("=== Ancillary hypotheses (Holm correction) ===\n\n")
+
+cat("H_FA — Friedman: condition affects participant-level FA rate:\n")
+cat(sprintf("  chi2_F(%d, N=%d) = %.3f,  p_raw = %.4f,  p_holm = %.4f,  W = %.4f\n",
+            friedman_fa$parameter, N_fr_fa,
+            friedman_fa$statistic, p_anc_raw["H_FA"], p_anc_holm["H_FA"], W_fa))
+cat(sprintf("  Decision: %s\n\n",
+            ifelse(p_anc_holm["H_FA"] < 0.05,
+                   "REJECT H0 — FA rate differs across conditions",
+                   "FAIL TO REJECT H0")))
+
+cat("H_CORR1 — Spearman rho (IR vs WR across participants):\n")
+cat(sprintf("  rho = %.4f,  p_raw = %.4f,  p_holm = %.4f  (N = %d)\n",
+            corr1$estimate, p_anc_raw["H_CORR1"], p_anc_holm["H_CORR1"],
+            nrow(ppt_ir_wr)))
+cat(sprintf("  Decision: %s\n\n",
+            ifelse(p_anc_holm["H_CORR1"] < 0.05,
+                   "REJECT H0 — IR and WR are positively correlated",
+                   "FAIL TO REJECT H0")))
+
+cat("H_CORR2 — IR-WR correlation per condition (descriptive only):\n")
+print(corr_by_cond)
+cat(sprintf("  rho(HH) = %.3f | rho(LL) = %.3f -> %s\n",
+            corr_by_cond$rho[corr_by_cond$condition == "HH"],
+            corr_by_cond$rho[corr_by_cond$condition == "LL"],
+            ifelse(corr_by_cond$rho[corr_by_cond$condition == "HH"] >
+                   corr_by_cond$rho[corr_by_cond$condition == "LL"],
+                   "HH stronger — supports H_CORR2",
+                   "HH not stronger — H_CORR2 not supported")))
+
+cat("\nH_MISS — Friedman: condition affects participant-level miss rate:\n")
+cat(sprintf("  chi2_F(%d, N=%d) = %.3f,  p_raw = %.4f,  p_holm = %.4f,  W = %.4f\n",
+            friedman_miss$parameter, N_fr_miss,
+            friedman_miss$statistic, p_anc_raw["H_MISS"], p_anc_holm["H_MISS"], W_miss))
+cat(sprintf("  Decision: %s\n\n",
+            ifelse(p_anc_holm["H_MISS"] < 0.05,
+                   "REJECT H0 — miss rate differs across conditions",
+                   "FAIL TO REJECT H0")))
+
+# IR vs WR scatter plot
+p_corr <- ggplot(ppt_ir_wr, aes(x=mean_Pr, y=mean_WR)) +
+  geom_point(alpha=0.6, size=2.5, colour="#264653") +
+  geom_smooth(method="lm", colour="#E76F51", se=TRUE, linewidth=1.2) +
+  annotate("text", x=Inf, y=-Inf, hjust=1.1, vjust=-0.5,
+           label=sprintf("ρ = %.3f, p = %.4f", corr1$estimate, corr1$p.value),
+           size=4.5, colour="#264653", fontface="italic") +
+  labs(title    = "H_CORR1: IR Corrected Memorability vs WR Accuracy",
+       subtitle = "Each point = one participant | Spearman correlation",
+       x = "Mean Corrected IR (Pr)", y = "Mean WR Accuracy") + th
+sv(p_corr, "P_CORR1_IR_vs_WR.png")
+
+write.csv(data.frame(
+  H        = names(p_anc_raw),
+  Test     = c("Friedman", "Spearman", "Friedman"),
+  p_raw    = round(p_anc_raw,  4),
+  p_holm   = round(p_anc_holm, 4),
+  sig_holm = p_anc_holm < 0.05
+), file.path(output_dir, "H_Ancillary_Holm.csv"), row.names = FALSE)
+```
+
+---
+
+# Step 25 — Master results table (all hypotheses with p-values)
+
+```{r master-table}
+# ─────────────────────────────────────────────────────────────────────────────
+# One table with every hypothesis, its test, raw p, corrected p, and decision.
+# Primary IR/WR are pre-planned (no correction beyond Dunn's internal Bonferroni).
+# ─────────────────────────────────────────────────────────────────────────────
+master <- data.frame(
+  H = c(
+    "H1","H2","H3","H4",
+    "H8","H9","H10","H11",
+    "H_POS",
+    "H5","H6",
+    "H7",
+    "H_RT1","H_RT2","H_RT3","H_RT4","H_RT5",
+    "H_RT6","H_RT7","H_RT8","H_RT9",
+    "H_BLK1","H_BLK2",
+    "H_FA","H_CORR1","H_CORR2","H_MISS"
+  ),
+  Family = c(
+    rep("Primary IR (planned)", 4),
+    rep("Primary WR (planned)", 4),
+    "Primary IR (effect size)",
+    rep("Voice (Holm)", 2),
+    "Voice (effect size)",
+    rep("RT_IR (BH/FDR)", 5),
+    rep("RT_WR (BH/FDR)", 4),
+    rep("Block (Holm)", 2),
+    rep("Ancillary (Holm)", 4)
+  ),
+  Test = c(
+    "KW","Wilcoxon","Wilcoxon","Dunn-Bonferroni",
+    "KW","Wilcoxon","Wilcoxon","Dunn-Bonferroni",
+    "Effect size comparison",
+    "Wilcoxon","Wilcoxon",
+    "Stratified KW (effect size)",
+    "KW","Wilcoxon","Wilcoxon","Wilcoxon","Spearman",
+    "KW","Wilcoxon","Wilcoxon","Wilcoxon",
+    "KW","KW",
+    "KW (trial-level)","Spearman","Stratified Spearman","KW"
+  ),
+  p_raw = round(c(
+    kw_ir$p.value, c_h2$w$p.value, c_h3$w$p.value, NA,
+    kw_wr$p.value, c_h9$w$p.value, c_h10$w$p.value, NA,
+    NA,
+    p_voice_raw["H5"], p_voice_raw["H6"],
+    NA,
+    p_rt_ir_raw, p_rt_wr_raw,
+    p_blk_raw,
+    p_anc_raw["H_FA"], p_anc_raw["H_CORR1"], NA, p_anc_raw["H_MISS"]
+  ), 4),
+  p_adjusted = round(c(
+    kw_ir$p.value, c_h2$w$p.value, c_h3$w$p.value, NA,
+    kw_wr$p.value, c_h9$w$p.value, c_h10$w$p.value, NA,
+    NA,
+    p_voice_holm["H5"], p_voice_holm["H6"],
+    NA,
+    p_rt_ir_bh, p_rt_wr_bh,
+    p_blk_holm,
+    p_anc_holm["H_FA"], p_anc_holm["H_CORR1"], NA, p_anc_holm["H_MISS"]
+  ), 4),
+  Correction = c(
+    rep("None (pre-planned)", 3), "Internal Bonferroni",
+    rep("None (pre-planned)", 3), "Internal Bonferroni",
+    "None",
+    rep("Holm", 2), "None",
+    rep("BH/FDR", 5), rep("BH/FDR", 4),
+    rep("Holm", 2),
+    "Holm","Holm","None","Holm"
+  )
+) %>%
+  mutate(
+    Decision = case_when(
+      is.na(p_adjusted)              ~ "See effect size / post-hoc",
+      p_adjusted < 0.05              ~ "Significant",
+      TRUE                           ~ "Not significant"
+    )
+  )
+
+master %>%
+  kable(caption = "Master results table — all hypotheses") %>%
+  kable_styling(bootstrap_options = c("striped","hover","bordered"),
+                full_width = FALSE, font_size = 11) %>%
+  column_spec(1, bold = TRUE) %>%
+  row_spec(which(master$Decision == "Significant"),
+           background = "#E8F8F5")
+
+write.csv(master, file.path(output_dir, "master_results_table.csv"), row.names = FALSE)
+cat("\nAll results saved to:", output_dir, "\n")
+```
+
+---
+
+
+# Step 26 — Multiple comparisons impact summary
+
+```{r mcc-summary}
+# ─────────────────────────────────────────────────────────────────────────────
+# Quick summary: how many tests survive correction per family?
+# ─────────────────────────────────────────────────────────────────────────────
+impact <- master %>%
+  filter(!is.na(p_adjusted), !is.na(p_raw)) %>%
+  group_by(Family, Correction) %>%
+  summarise(
+    Total_tests     = n(),
+    Sig_before      = sum(p_raw      < 0.05, na.rm = TRUE),
+    Sig_after       = sum(p_adjusted < 0.05, na.rm = TRUE),
+    Lost            = Sig_before - Sig_after,
+    .groups = "drop"
+  )
+
+cat("=== Multiple comparison correction impact ===\n\n")
+impact %>%
+  kable(caption = "Significant results before vs after correction per family") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+
+cat(sprintf("\nTotal tests with correction applied : %d\n", sum(impact$Total_tests)))
+cat(sprintf("Significant before correction       : %d\n", sum(impact$Sig_before)))
+cat(sprintf("Significant after  correction       : %d\n", sum(impact$Sig_after)))
+cat(sprintf("Results that lost significance      : %d\n", sum(impact$Lost)))
+
+# Forest-style plot
+mcc_plot_data <- master %>%
+  filter(!is.na(p_raw), !is.na(p_adjusted)) %>%
+  mutate(
+    H      = factor(H, levels = rev(H)),
+    status = case_when(
+      p_raw < 0.05 & p_adjusted < 0.05  ~ "Survives correction",
+      p_raw < 0.05 & p_adjusted >= 0.05 ~ "Lost significance",
+      TRUE                               ~ "Not significant"
+    ),
+    status = factor(status, levels = c("Survives correction",
+                                       "Lost significance","Not significant"))
+  )
+
+p_mcc <- ggplot(mcc_plot_data, aes(y = H)) +
+  geom_point(aes(x = p_raw), colour = "grey60", size = 3, shape = 1) +
+  geom_point(aes(x = p_adjusted, fill = status),
+             size = 4, shape = 21, colour = "grey20") +
+  geom_segment(aes(x = p_raw, xend = p_adjusted, yend = H),
+               colour = "grey70", linewidth = 0.5, linetype = "dashed") +
+  geom_vline(xintercept = 0.05, colour = "#E74C3C",
+             linewidth = 0.9, linetype = "longdash") +
+  scale_x_continuous(limits = c(0, 1),
+    breaks = c(0, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0)) +
+  scale_fill_manual(values = c(
+    "Survives correction" = "#2A9D8F",
+    "Lost significance"   = "#E76F51",
+    "Not significant"     = "#ADB5BD"
+  ), name = "Status") +
+  facet_grid(Family ~ ., scales = "free_y", space = "free_y") +
+  labs(title    = "Multiple Comparisons: Raw vs Adjusted p-values",
+       subtitle = "Open circle = raw p | Filled = adjusted p | Red line = α = 0.05",
+       x = "p-value", y = NULL) +
+  theme_classic(base_size = 12) +
+  theme(plot.title    = element_text(face="bold", size=13),
+        strip.text    = element_text(face="bold", size=9),
+        strip.background = element_rect(fill="grey95", colour="grey80"),
+        panel.spacing = unit(0.4, "lines"),
+        legend.position = "right")
+
+sv(p_mcc, "P_Multiple_Comparisons.png")
+```
+
+# Step 27 — Post-Hoc Analysis for Ancillary Hypotheses (H_FA and H_MISS)
+
+```{r h4-post-hoc}
+# ─────────────────────────────────────────────────────────────────────────────
+# Post-hoc pairwise comparisons for FA Rate and Miss Rate
+# Because Friedman tests for H_FA and H_MISS were significant (p < 0.001),
+# we perform pairwise paired Wilcoxon tests with Holm correction to see
+# exactly which conditions differ (e.g., to check if HL > HH for FA rate).
+# ─────────────────────────────────────────────────────────────────────────────
+
+conds <- c("HH", "HL", "LH", "LL")
+pairs <- combn(conds, 2, simplify = FALSE)
+pair_names <- sapply(pairs, function(p) paste(p[1], "vs", p[2]))
+
+# --- 1. FA Rate Post-hoc ---
+fa_p_raw <- sapply(pairs, function(p) {
+  wilcox.test(wide_fa_fr[[p[1]]], wide_fa_fr[[p[2]]], paired = TRUE, exact = FALSE)$p.value
+})
+fa_p_holm <- p.adjust(fa_p_raw, method = "holm")
+
+cat("=== Post-Hoc for H_FA (False Alarm Rate) ===\n")
+fa_post_df <- data.frame(
+  Pair   = pair_names,
+  p_raw  = round(fa_p_raw, 4),
+  p_holm = round(fa_p_holm, 4),
+  sig    = fa_p_holm < 0.05
+)
+print(fa_post_df)
+
+# Check specifically which is higher between HL and HH
+fa_mean_HH <- mean(wide_fa_fr$HH)
+fa_mean_HL <- mean(wide_fa_fr$HL)
+cat(sprintf("\nMeans: HH = %.4f | HL = %.4f\n", fa_mean_HH, fa_mean_HL))
+if (fa_mean_HL > fa_mean_HH && fa_post_df$sig[fa_post_df$Pair == "HH vs HL"]) {
+  cat("Result: HL generated significantly more false alarms than HH.\n")
+} else if (fa_mean_HL > fa_mean_HH) {
+  cat("Result: HL is nominally higher than HH, but check if it is significant (see p_holm above).\n")
+} else {
+  cat("Result: HH is higher than or equal to HL.\n")
+}
+
+cat("\n--------------------------------------------------\n\n")
+
+# --- 2. Miss Rate Post-hoc ---
+miss_p_raw <- sapply(pairs, function(p) {
+  wilcox.test(wide_miss_fr[[p[1]]], wide_miss_fr[[p[2]]], paired = TRUE, exact = FALSE)$p.value
+})
+miss_p_holm <- p.adjust(miss_p_raw, method = "holm")
+
+cat("=== Post-Hoc for H_MISS (Miss Rate) ===\n")
+miss_post_df <- data.frame(
+  Pair   = pair_names,
+  p_raw  = round(miss_p_raw, 4),
+  p_holm = round(miss_p_holm, 4),
+  sig    = miss_p_holm < 0.05
+)
+print(miss_post_df)
+```
+
+
+
+
+
+
+
+```{r}
+# =============================================================================
+# POSTER SUMMARY TABLES
+# Three tables for poster verification alongside plots
+# Raw values only — no percent format
+# =============================================================================
+
+# =============================================================================
+# TABLE 1 — IR Memorability + Miss Rate by Condition
+# Combines corrected memorability and miss rate in one table
+# so the reader can verify both H1 and H_MISS from one place
+# =============================================================================
+
+# IR memorability per condition (collapsed across voice)
+# =============================================================================
+# TABLE 1 — IR Memorability + Miss Rate by Condition
+# Combines corrected memorability and miss rate in one table
+# so the reader can verify both H1 and H_MISS from one place
+# =============================================================================
+
+# IR memorability per condition (collapsed across voice)
+ir_summary <- condition_scores %>%
+  group_by(condition) %>%
+  summarise(
+    N                    = n(),
+    Mean_IR              = round(mean(ir_rate,        na.rm = TRUE), 3),
+    SD_IR                = round(sd(ir_rate,          na.rm = TRUE), 3),
+    Mean_Corrected_Mem   = round(mean(corrected_mem,  na.rm = TRUE), 3),
+    SD_Corrected_Mem     = round(sd(corrected_mem,    na.rm = TRUE), 3),
+    .groups = "drop"
+  ) %>%
+  mutate(condition = factor(condition, levels = c("HH","HL","LH","LL"))) %>%
+  arrange(condition)
+
+# Miss rate per condition
+miss_summary <- ir_events %>%
+  filter(condition %in% c("HH","HL","LH","LL")) %>%
+  group_by(condition) %>%
+  summarise(
+    Mean_Miss = round(mean(!hit, na.rm = TRUE), 3),
+    SD_Miss   = round(sd(!hit,   na.rm = TRUE), 3),
+    .groups = "drop"
+  ) %>%
+  mutate(condition = factor(condition, levels = c("HH","HL","LH","LL"))) %>%
+  arrange(condition)
+
+# Join into one table
+table1 <- ir_summary %>%
+  left_join(miss_summary, by = "condition") %>%
+  rename(
+    Condition          = condition,
+    `N (participants)` = N,
+    `Mean IR`          = Mean_IR,
+    `SD IR`            = SD_IR,
+    `Mean Corrected`   = Mean_Corrected_Mem,
+    `SD Corrected`     = SD_Corrected_Mem,
+    `Mean Miss`        = Mean_Miss,
+    `SD Miss`          = SD_Miss
+  )
+
+cat("=== TABLE 1: IR Memorability and Miss Rate by Condition ===\n\n")
+table1 %>%
+  kable(
+    caption = "Table 1. IR memorability scores and miss rates by word memorability condition. Values are proportions (0–1).",
+    align   = c("l", rep("r", ncol(table1) - 1))
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "bordered"),
+    full_width        = FALSE,
+    font_size         = 12
+  ) %>%
+  column_spec(1, bold = TRUE) %>%
+  column_spec(5, bold = TRUE, color = "white",
+              background = "#2E86AB") %>%   # highlight corrected mem column (now column 5)
+  row_spec(4, bold = TRUE, color = "white",
+           background = "#E76F51")           # highlight LL row
+
+write.csv(table1,
+          file.path(output_dir, "Poster_Table1_IR_Miss.csv"),
+          row.names = FALSE)
+
+
+
+# =============================================================================
+# TABLE 2 — RT by Condition (collapsed across voice)
+# Shows RT_IR and RT_WR means per condition — for H_RT1 and H_RT6
+# =============================================================================
+
+rt_condition <- participant_scores %>%
+  filter(condition %in% c("HH","HL","LH","LL")) %>%
+  group_by(condition) %>%
+  summarise(
+    N           = n_distinct(participant_id),
+    Mean_RT_IR  = round(mean(mean_rt_IR, na.rm = TRUE), 1),
+    SD_RT_IR    = round(sd(mean_rt_IR,   na.rm = TRUE), 1),
+    Median_RT_IR = round(median(mean_rt_IR, na.rm = TRUE), 1),
+    Mean_RT_WR  = round(mean(mean_rt_WR, na.rm = TRUE), 1),
+    SD_RT_WR    = round(sd(mean_rt_WR,   na.rm = TRUE), 1),
+    Median_RT_WR = round(median(mean_rt_WR, na.rm = TRUE), 1),
+    .groups = "drop"
+  ) %>%
+  mutate(condition = factor(condition, levels = c("HH","HL","LH","LL"))) %>%
+  arrange(condition) %>%
+  rename(
+    Condition      = condition,
+    N              = N,
+    `Mean RT_IR`   = Mean_RT_IR,
+    `SD RT_IR`     = SD_RT_IR,
+    `Median RT_IR` = Median_RT_IR,
+    `Mean RT_WR`   = Mean_RT_WR,
+    `SD RT_WR`     = SD_RT_WR,
+    `Median RT_WR` = Median_RT_WR
+  )
+
+cat("\n=== TABLE 2: Reaction Times by Condition (ms) ===\n\n")
+rt_condition %>%
+  kable(
+    caption = "Table 2. Mean and median reaction times (ms) by word memorability condition. RT_IR = time from sentence onset to Spacebar press. RT_WR = time from Spacebar to Yes/No response.",
+    align   = c("l", rep("r", ncol(rt_condition) - 1))
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "bordered"),
+    full_width        = FALSE,
+    font_size         = 12
+  ) %>%
+  column_spec(1, bold = TRUE) %>%
+  add_header_above(
+    c(" " = 2, "IR Reaction Time (ms)" = 3, "WR Reaction Time (ms)" = 3)
+  )
+
+write.csv(rt_condition,
+          file.path(output_dir, "Poster_Table2_RT_Condition.csv"),
+          row.names = FALSE)
+
+
+# =============================================================================
+# TABLE 3 — RT by Voice (Active vs Passive)
+# Shows RT_IR and RT_WR means per voice — for H_RT4 and H_RT8
+# =============================================================================
+
+rt_voice <- participant_scores %>%
+  filter(!is.na(voice_label)) %>%
+  group_by(voice_label) %>%
+  summarise(
+    N            = n_distinct(participant_id),
+    Mean_RT_IR   = round(mean(mean_rt_IR, na.rm = TRUE), 1),
+    SD_RT_IR     = round(sd(mean_rt_IR,   na.rm = TRUE), 1),
+    Median_RT_IR = round(median(mean_rt_IR, na.rm = TRUE), 1),
+    Mean_RT_WR   = round(mean(mean_rt_WR, na.rm = TRUE), 1),
+    SD_RT_WR     = round(sd(mean_rt_WR,   na.rm = TRUE), 1),
+    Median_RT_WR = round(median(mean_rt_WR, na.rm = TRUE), 1),
+    .groups = "drop"
+  ) %>%
+  mutate(voice_label = factor(voice_label, levels = c("Active","Passive"))) %>%
+  arrange(voice_label) %>%
+  rename(
+    Voice          = voice_label,
+    N              = N,
+    `Mean RT_IR`   = Mean_RT_IR,
+    `SD RT_IR`     = SD_RT_IR,
+    `Median RT_IR` = Median_RT_IR,
+    `Mean RT_WR`   = Mean_RT_WR,
+    `SD RT_WR`     = SD_RT_WR,
+    `Median RT_WR` = Median_RT_WR
+  )
+
+cat("\n=== TABLE 3: Reaction Times by Voice (ms) ===\n\n")
+rt_voice %>%
+  kable(
+    caption = "Table 3. Mean and median reaction times (ms) by sentence voice. Active voice produced faster RT_IR responses.",
+    align   = c("l", rep("r", ncol(rt_voice) - 1))
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "bordered"),
+    full_width        = FALSE,
+    font_size         = 12
+  ) %>%
+  column_spec(1, bold = TRUE) %>%
+  add_header_above(
+    c(" " = 2, "IR Reaction Time (ms)" = 3, "WR Reaction Time (ms)" = 3)
+  )
+
+write.csv(rt_voice,
+          file.path(output_dir, "Poster_Table3_RT_Voice.csv"),
+          row.names = FALSE)
+
+
+# =============================================================================
+# COMPACT VERSIONS — minimal tables for tight poster space
+# Same data, fewer columns — just Mean and SD
+# =============================================================================
+
+cat("\n=== COMPACT TABLE 1 (for poster): IR Memorability + Miss Rate ===\n\n")
+
+compact_t1 <- data.frame(
+  Condition       = c("HH (High–High)", "HVL (High–Low)",
+                      "LVH (Low–High)", "LVL (Low–Low)"),
+  `Mean Corrected IR (SD)` = paste0(
+    table1$`Mean Corrected`, " (", table1$`SD Corrected`, ")"
+  ),
+  `Mean Miss Rate (SD)` = paste0(
+    table1$`Mean Miss`, " (", table1$`SD Miss`, ")"
+  )
+)
+
+compact_t1 %>%
+  kable(
+    caption = "Corrected IR memorability and miss rate by condition (mean ± SD). Values are proportions.",
+    col.names = c("Condition", "Corrected IR — Mean (SD)",
+                  "Miss Rate — Mean (SD)"),
+    align = c("l","r","r")
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped","hover","bordered"),
+    full_width = FALSE, font_size = 12
+  ) %>%
+  column_spec(1, bold = TRUE) %>%
+  row_spec(4, bold = TRUE, color = "white", background = "#E76F51")
+
+
+cat("\n=== COMPACT TABLE 2 (for poster): RT by Voice ===\n\n")
+
+compact_t2 <- data.frame(
+  Voice = c("Active", "Passive"),
+  `RT_IR Mean (SD)` = paste0(
+    rt_voice$`Mean RT_IR`, " (", rt_voice$`SD RT_IR`, ")"
+  ),
+  `RT_WR Mean (SD)` = paste0(
+    rt_voice$`Mean RT_WR`, " (", rt_voice$`SD RT_WR`, ")"
+  )
+)
+
+compact_t2 %>%
+  kable(
+    caption = "Reaction times (ms) by voice. Active voice produced faster IR responses.",
+    col.names = c("Voice", "RT_IR — Mean (SD) ms",
+                  "RT_WR — Mean (SD) ms"),
+    align = c("l","r","r")
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped","hover","bordered"),
+    full_width = FALSE, font_size = 12
+  ) %>%
+  column_spec(1, bold = TRUE)
+
+cat("\nAll tables saved to:", output_dir, "\n")
+```
+
+
+```{r}
+# install.packages("ggdist")  # if not installed
+library(ggdist)
+
+COND_COLS <- c(
+  "HH" = "#003049",
+  "HL" = "#1D4E89",
+  "LH" = "#A75D00",
+  "LL" = "#780000"
+)
+
+# ── H1a: Raindrop — IR by Condition ──────────────────────────
+p_h1a <- ggplot(condition_scores,
+                aes(y = condition, x = corrected_mem, 
+                    fill = condition, colour = condition)) +
+  # Half-violin (density on top)
+  stat_halfeye(adjust = 1, width = 0.6, alpha = 0.6,
+               .width = 0, point_colour = NA, 
+               justification = -0.15) +
+  # Boxplot (thin, in the middle)
+  geom_boxplot(width = 0.12, outlier.shape = NA, 
+               fill = "white", alpha = 0.6, colour = "grey30") +
+  # Jitter dots (below)
+  geom_jitter(height = 0.15, width = 0, size = 1, alpha = 0.6) +
+  # Mean point
+  stat_summary(fun = mean, geom = "point", shape = 18, 
+               size = 3.5, colour = "black") +
+  scale_fill_manual(values = COND_COLS, guide = "none") +
+  scale_colour_manual(values = COND_COLS, guide = "none") +
+  scale_y_discrete(limits = rev(c("HH","HL","LH","LL"))) +
+  labs(title = "Corrected IR (Pr) by Condition",
+       subtitle = "Density + jitter + boxplot | Diamond = mean",
+       x = "Corrected Memorability IR", y = "Condition") +
+  th
+
+sv(p_h1a, "H1a_Raindrop_IR.png")
+
+
+# ── H1b: Raindrop — WR by Condition ──────────────────────────
+wr_cond <- condition_scores %>% filter(!is.na(wr_rate))
+
+p_h1b <- ggplot(wr_cond,
+                aes(y = condition, x = wr_rate, 
+                    fill = condition, colour = condition)) +
+  stat_halfeye(adjust = 1, width = 0.6, alpha = 0.6,
+               .width = 0, point_colour = NA, 
+               justification = -0.15) +
+  geom_boxplot(width = 0.12, outlier.shape = NA, 
+               fill = "white", alpha = 0.6, colour = "grey30") +
+  geom_jitter(height = 0.15, width = 0, size = 1, alpha = 0.6) +
+  stat_summary(fun = mean, geom = "point", shape = 18, 
+               size = 3.5, colour = "black") +
+  scale_fill_manual(values = COND_COLS, guide = "none") +
+  scale_colour_manual(values = COND_COLS, guide = "none") +
+  scale_y_discrete(limits = rev(c("HH","HL","LH","LL"))) +
+  labs(title = "WR Accuracy by Condition",
+       subtitle = "Density + jitter + boxplot | Diamond = mean",
+       x = "WR Accuracy", y = "Condition") +
+  th
+
+sv(p_h1b, "H1b_Raindrop_WR.png")
+
+```
+
+
+```{r}
+library(ggdist)
+
+# ── Prepare voice RT data ────────────────────────────────────
+voice_rt_ir <- participant_scores %>%
+  filter(!is.na(mean_rt_IR)) %>%
+  group_by(participant_id, voice_label) %>%
+  summarise(rt = mean(mean_rt_IR, na.rm = TRUE), .groups = "drop")
+
+voice_rt_wr <- participant_scores %>%
+  filter(!is.na(mean_rt_WR)) %>%
+  group_by(participant_id, voice_label) %>%
+  summarise(rt = mean(mean_rt_WR, na.rm = TRUE), .groups = "drop")
+
+VOICE_COLS <- c("Active" = "#7B68EE", "Passive" = "#4682B4")
+
+# ── H2 IR RT: Boxplot + Jitter + Density ─────────────────────
+p_h2_ir <- ggplot(voice_rt_ir, aes(x = voice_label, y = rt, 
+                                    fill = voice_label, 
+                                    colour = voice_label)) +
+  # Density on the right side
+  stat_halfeye(adjust = 1, width = 0.4, alpha = 0.3,
+               .width = 0, point_colour = NA,
+               justification = -0.2, side = "right",
+               fill = "grey80", colour = NA) +
+  # Boxplot in center
+  geom_boxplot(width = 0.15, outlier.shape = NA,
+               alpha = 0.8, colour = "grey30") +
+  # Jitter on the left
+geom_point(
+  position = position_jitter(width = 0.08, height = 0),
+  size = 1.3,
+  alpha = 0.35
+) +
+  # Mean diamond
+  stat_summary(fun = mean, geom = "point", shape = 18,
+               size = 4, colour = "white") +
+  # Mean label
+  stat_summary(fun = mean, geom = "text",
+               aes(label = after_stat(sprintf("%.0f ms", y))),
+               hjust = -0.3, size = 4, fontface = "bold",
+               colour = "grey20") +
+  scale_fill_manual(values = VOICE_COLS, guide = "none") +
+  scale_colour_manual(values = VOICE_COLS, guide = "none") +
+  labs(title = "IR Reaction Time by Voice",
+       subtitle = "Jitter + Boxplot + Density | Diamond = mean",
+       x = "Voice", y = "Mean IR Reaction Time (ms)") +
+  th +
+  theme(
+    axis.line = element_line(colour = "black", linewidth = 0.6),
+    axis.ticks = element_line(colour = "black")
+)
+
+sv(p_h2_ir, "H2_RT_IR_Voice.png")
+
+
+# ── H2 WR RT: Boxplot + Jitter + Density ─────────────────────
+p_h2_wr <- ggplot(voice_rt_wr, aes(x = voice_label, y = rt,
+                                    fill = voice_label,
+                                    colour = voice_label)) +
+  stat_halfeye(adjust = 1, width = 0.4, alpha = 0.3,
+               .width = 0, point_colour = NA,
+               justification = -0.2, side = "right",
+               fill = "grey80", colour = NA) +
+  geom_boxplot(width = 0.15, outlier.shape = NA,
+               alpha = 0.8, colour = "grey30") +
+geom_point(
+  position = position_jitter(width = 0.08, height = 0),
+  size = 1.3,
+  alpha = 0.35
+)  +
+  stat_summary(fun = mean, geom = "point", shape = 18,
+               size = 4, colour = "white") +
+  stat_summary(fun = mean, geom = "text",
+               aes(label = after_stat(sprintf("%.0f ms", y))),
+               hjust = -0.3, size = 4, fontface = "bold",
+               colour = "grey20") +
+  scale_fill_manual(values = VOICE_COLS, guide = "none") +
+  scale_colour_manual(values = VOICE_COLS, guide = "none") +
+  labs(title = "WR Reaction Time by Voice",
+       subtitle = "Jitter + Boxplot + Density | Diamond = mean",
+       x = "Voice", y = "Mean WR Reaction Time (ms)") +
+  th+ 
+  theme(
+    axis.line = element_line(colour = "black", linewidth = 0.6),
+    axis.ticks = element_line(colour = "black")
+)
+
+sv(p_h2_wr, "H2_RT_WR_Voice.png")
+
+```
+
+
+```{r}
+# ── H3: Subject vs Object — Paired Slope Plot ────────────────
+# Uses: wide_ir (created at line 1968 from condition_scores)
+
+subj_scores <- wide_ir %>%
+  select(participant_id, high_subj, low_subj) %>%
+  pivot_longer(cols = c(high_subj, low_subj),
+               names_to = "group", values_to = "pr") %>%
+  mutate(group = ifelse(group == "high_subj", 
+                        "High Subject", "Low Subject"))
+
+p_h3 <- ggplot(subj_scores, 
+               aes(x = group, y = pr, group = participant_id)) +
+  # Individual participant lines
+  geom_line(alpha = 0.1, colour = "black") +
+  geom_point(aes(colour = group), alpha = 0.3, size = 1.5) +
+  # Group mean (bold)
+  stat_summary(aes(group = 1), fun = mean, geom = "line",
+               linewidth = 2.5, colour = "#264653") +
+  stat_summary(aes(group = 1), fun = mean, geom = "point",
+               size = 6, colour = "#264653", shape = 16) +
+  # Mean labels
+  stat_summary(aes(group = 1, 
+                   label = after_stat(sprintf("%.3f", y))),
+               fun = mean, geom = "text", vjust = -1.5, 
+               size = 4.5, fontface = "bold", colour = "#264653") +
+scale_colour_manual(
+  values = c(
+    "High Subject" = "#1D4E89",
+    "Low Subject"  = "#B54708"
+  ),
+  guide = "none"
+) +
+  labs(title = "Subject Noun Effect on Corrected IR",
+       subtitle = "Each line = one participant | Bold = group mean",
+       x = NULL, y = "Corrected Memorability (Pr)") +
+  th
+
+sv(p_h3, "H3_Subject_Slope.png")
+
+```
+
+
+```{r}
+# ── H3b: Object Noun — Paired Slope Plot ────────────────────
+obj_scores <- wide_ir %>%
+  select(participant_id, high_obj, low_obj) %>%
+  pivot_longer(cols = c(high_obj, low_obj),
+               names_to = "group", values_to = "pr") %>%
+  mutate(group = ifelse(group == "high_obj", 
+                        "High Object", "Low Object"))
+
+p_h3b <- ggplot(obj_scores, 
+                aes(x = group, y = pr, group = participant_id)) +
+  geom_line(alpha = 0.1, colour = "black") +
+  geom_point(aes(colour = group), alpha = 0.3, size = 1.5) +
+  stat_summary(aes(group = 1), fun = mean, geom = "line",
+               linewidth = 2.5, colour = "#264653") +
+  stat_summary(aes(group = 1), fun = mean, geom = "point",
+               size = 6, colour = "#264653", shape = 16) +
+  stat_summary(aes(group = 1, 
+                   label = after_stat(sprintf("%.3f", y))),
+               fun = mean, geom = "text", vjust = -1.5, 
+               size = 4.5, fontface = "bold", colour = "#264653") +
+  scale_colour_manual(
+    values = c("High Object" = "#1D4E89", 
+               "Low Object" = "#B54708"),
+    guide = "none") +
+  labs(title = "Object Noun Effect on Corrected IR",
+       subtitle = "Each line = one participant | Bold = group mean",
+       x = NULL, y = "Corrected Memorability (Pr)") +
+  th
+
+sv(p_h3b, "H3b_Object_Slope.png")
+
+```
+
+
+
+
+
+
+```{r}
+# ── H4 Miss Rate: Violin + Jitter ────────────────────────────
+miss_plot_data <- miss_by_cond %>%
+  mutate(condition = factor(condition, levels = c("HH","HL","LH","LL")))
+
+COND_COLS <- c("HH" = "#2E86AB", "HL" = "#457B9D",
+               "LH" = "#E9C46A", "LL" = "#E76F51")
+
+p_h4_miss <- ggplot(miss_plot_data,
+                    aes(x = condition, y = miss_rate, fill = condition)) +
+  # Violin for distribution shape
+  geom_violin(alpha = 0.35, colour = NA, width = 0.7, trim = FALSE) +
+  # Jitter points ON TOP of violin
+  geom_jitter(aes(colour = condition), width = 0.1, size = 1.2, alpha = 0.4) +
+  # Boxplot (thin, inside the violin)
+  geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white",
+               colour = "grey30", alpha = 0.8) +
+  # Mean diamond
+  stat_summary(fun = mean, geom = "point", shape = 18, size = 4, colour = "red") +
+  # Mean label
+  stat_summary(fun = mean, geom = "text",
+               aes(label = after_stat(sprintf("%.3f", y))),
+               vjust = -1.5, size = 4, fontface = "bold", colour = "grey20") +
+  scale_fill_manual(values = COND_COLS, guide = "none") +
+  scale_colour_manual(values = COND_COLS, guide = "none") +
+  scale_y_continuous() +
+  labs(title    = "Miss Rate by Condition",
+       subtitle = "Violin = distribution | Dots = participants | Box = median + IQR | Diamond = mean",
+       x = "Condition", y = "Miss Rate") +
+  th
+
+sv(p_h4_miss, "H4_Miss_Violin.png")
+
+
+```
+
+
